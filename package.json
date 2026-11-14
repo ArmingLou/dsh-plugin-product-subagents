@@ -35,15 +35,16 @@
     "url": "git+https://github.com/shaokeyibb/dsh-plugin-product-subagents.git"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.2.2-rc.2"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.25.0",
     "zod": "^3.23.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-subagent": "~0.2.0-rc.1",
-    "@deepseek-ai/dsh-tools": "~0.2.0-rc.1",
+    "@deepseek-ai/dsh-subagent": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.2",
     "@deepseek-ai/cordis": "^4.0.4"
   },
   "dsh": {

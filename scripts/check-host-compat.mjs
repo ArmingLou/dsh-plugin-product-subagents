@@ -284,7 +284,19 @@ async function main() {
     if (fn.length === expected) ok(`ctx.subagents.${name}.length === ${expected} (call shape matches)`)
     else bad(`ctx.subagents.${name}.length === ${fn.length}, expected ${expected}: the call site has to be re-checked`)
   }
-  arity('listChildren', 2) // (parentSessionId, signal)
+  // Direct-child discovery: 0.2.2-rc.2 removed listChildren() in favour of the
+  // recursive listDescendants(); lib/host-compat.js filters depth === 1 rows.
+  const hasListChildren = typeof proto.listChildren === 'function'
+  const hasListDescendants = typeof proto.listDescendants === 'function'
+  if (hasListChildren) {
+    ok('ctx.subagents.listChildren() present (direct-child discovery)')
+    arity('listChildren', 2) // (parentSessionId, signal)
+  } else if (hasListDescendants) {
+    ok('ctx.subagents.listChildren() replaced by listDescendants(); the plugin filters depth === 1 child rows')
+    arity('listDescendants', 2) // (rootSessionId, signal)
+  } else {
+    bad('ctx.subagents exposes neither listChildren nor listDescendants: direct-child discovery is broken')
+  }
   arity(typeof proto.startActivation === 'function' ? 'startActivation' : 'startContinuable', 1) // (spec)
 
   // 4. the capability advertisement must cover the runtime's contract EXACTLY.
@@ -404,6 +416,8 @@ async function main() {
     ['startContinuable kept as the pre-0.2.1 fallback', 'ctx.subagents.startContinuable?.bind(ctx.subagents)'],
     ['loud throw when both names are gone', 'exposes neither startActivation nor startContinuable'],
     ["delivery: 'parent' (the pre-rename announcement semantics)", "delivery: 'parent'"],
+    ['flat start request spread (0.2.2-rc.2 flattened SubagentActivationSpec)', '...requestBody'],
+    ['nested request kept for pre-0.2.2-rc.2 hosts', 'request: requestBody'],
   ]) {
     if (delegateSrc.includes(needle)) ok(`lib/tools/product-delegate.js ${label}`)
     else bad(`lib/tools/product-delegate.js is missing: ${label}`)

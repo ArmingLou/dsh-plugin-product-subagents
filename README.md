@@ -37,12 +37,13 @@ permission ceiling, and cross-platform process launching.
 
 ## Requirements
 
-- A DeepSeek Harness deployment (web profile) running **dsh `0.2.0-rc.1`**
+- A DeepSeek Harness deployment (web profile) running **dsh `0.2.3-alpha.2`**
   (the `0.2` line). This release targets the 0.2 subagent/tools seams; on
   dsh `0.1.x` use plugin `0.6.x`.
 - At least one product CLI on `PATH` and authenticated: `claude`, `codex`, or
   an ACP CLI (`opencode`, `agent`, `cbc`, …).
-- Node ≥ 18.
+- Node `^24.22.3 || >=26.13.1` (matches the dsh runtime; Node 22 and older
+  are no longer supported).
 
 Verify an installation against the running harness with `npm run check:host`
 (see [Host compatibility](#host-compatibility)).
@@ -414,15 +415,17 @@ the same keys.
 
 ## Host compatibility
 
-This plugin tracks a DSH generation: **dsh `0.2.x`** (peer
-`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` `~0.2.0-rc.1`). DSH
+This plugin tracks a DSH generation: **dsh `0.2.3-alpha.2`** (peer
+`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` `^0.2.3-alpha.2`,
+`@deepseek-ai/cordis` `^4.2.0-alpha.1`). DSH
 refuses to load a plugin whose `@deepseek-ai/dsh*` peer ranges do not satisfy
 the *running* version, so a harness upgrade disables an un-updated plugin —
 pair them as follows:
 
 | dsh runtime | plugin |
 | --- | --- |
-| `0.2.x` | `0.7.x` (this release) |
+| `0.2.3-alpha.x` | `0.7.29+` (this release) |
+| `0.2.0`–`0.2.2` | `0.7.x` |
 | `0.1.x` | `0.6.x` |
 
 After upgrading dsh, verify an installation against the running harness:
@@ -437,9 +440,9 @@ It runs the host's **own** compatibility predicate against this `package.json`,
 checks the `ctx.subagents` and session seams this plugin uses, and registers
 all six plugin tools through the runtime's `defineTool`. Two seams it guards
 specifically: `Session.snapshotEvents()` (the log reader behind cold-resume
-recovery) and `ctx.subagents.listChildren()` entries (dsh 0.2 dropped their
-`activity` / `hasChildren` fields; `lib/host-compat.js` derives them locally
-with the host's own residency rule).
+recovery) and the child-catalog rows (`ctx.subagents.listDescendants()` since
+0.2.2-rc.2; the plugin filters the `depth === 1` rows and derives `activity`
+locally with the host's own residency rule).
 
 ## Development
 
@@ -451,7 +454,7 @@ npm run lint    # syntax-check every module
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the bridge contract, the
 permission model, and how to add products. CI runs the suite on macOS /
-Ubuntu / Windows × Node 18/20/22.
+Ubuntu / Windows × Node 24/26.
 
 > **Smoke-testing a freeze tarball:** the frozen delivery archive does **not** contain
 > `node_modules`. Unpacking it and running `node --test` there fails with missing

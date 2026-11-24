@@ -1,3 +1,18 @@
+## [0.7.29] — 2026-11-24
+
+**兼容性跟进：dsh `0.2.3-alpha.2` / cordis `4.2.0-alpha.1`。**
+
+- `engines.dsh` 改为 `^0.2.3-alpha.2`;peer 依赖
+  `@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` 对齐 `^0.2.3-alpha.2`,
+  `@deepseek-ai/cordis` 对齐 `^4.2.0-alpha.1`,重新生成 `package-lock.json`。
+- `engines.node` 改为 `^24.22.3 || >=26.13.1`(dsh 0.2.3-alpha.1 起的运行时下限,
+  Node 22 不再支持);CI 矩阵同步为 Node 24/26。
+- 代码无需改动:`npm run check:host` 在真实 `0.2.3-alpha.2` 安装上全项通过
+  (`SubagentCapabilities` 成员、`listDescendants` 目录面、`snapshotEvents()`
+  日志读取口、6 个工具的运行时 `defineTool` 形状、`jsonSafe()` 结果契约);
+  `npm test` / `npm run lint` 全绿。仅更新 README(中/英)与 CHANGELOG 的
+  支持版本说明。
+
 ## [0.7.28] — 2026-10-31
 
 **分段静态判定：工作区内的日常命令不再弹窗；面板显示命令原文 + 拦截原因。**

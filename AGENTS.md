@@ -20,7 +20,7 @@ npm run lint       # syntax-check every module (node --check)
 ```
 
 Never add tests that require a real product CLI or an API key — the suite must
-run green on CI (macOS / Ubuntu / Windows × Node 18/20/22) with no credentials.
+run green on CI (macOS / Ubuntu / Windows × Node 24/26) with no credentials.
 
 ## Repo layout
 

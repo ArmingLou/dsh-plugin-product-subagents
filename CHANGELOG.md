@@ -1,3 +1,18 @@
+## [0.7.30] — 2026-11-29
+
+**兼容性跟进：dsh `0.2.3-alpha.3` / cordis `4.2.0-alpha.2`。**
+
+- `engines.dsh` 改为 `^0.2.3-alpha.3`;peer 依赖
+  `@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` 对齐 `^0.2.3-alpha.3`,
+  `@deepseek-ai/cordis` 对齐 `^4.2.0-alpha.2`,重新生成 `package-lock.json`。
+- 代码无需改动:`npm run check:host` 在真实 `0.2.3-alpha.3` 安装上全项通过
+  (`defineTool` 的 `output { schema, render }` 契约、`ToolRuntime.register` 形状、
+  `SubagentCapabilities` 成员集合 `agentOptions/agentPreset/outputSchema/depthLimit`、
+  `snapshotEvents()` 日志读取口、`ctx.get('approval')` 的
+  `request`/`effectivePolicy`/`setPolicy`、6 个工具的运行时注册、`jsonSafe()`
+  结果契约均未变);`npm test` / `npm run lint` 全绿。仅更新 README(中/英)与
+  CHANGELOG 的支持版本说明。
+
 ## [0.7.29] — 2026-11-24
 
 **兼容性跟进：dsh `0.2.3-alpha.2` / cordis `4.2.0-alpha.1`。**

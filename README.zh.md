@@ -18,7 +18,7 @@
 
 ## 环境要求
 
-- DeepSeek Harness 部署(web profile),dsh 版本为 **`0.2.3-alpha.2`**(即 0.2 线)。
+- DeepSeek Harness 部署(web profile),dsh 版本为 **`0.2.3-alpha.3`**(即 0.2 线)。
   本版本适配 0.2 的 subagent / tools 接口;dsh `0.1.x` 请用插件 `0.6.x`。
 - 至少一个产品 CLI 在 `PATH` 且已登录:`claude`、`codex`,或某个 ACP CLI(`opencode`、`agent`、`cbc`…)。
 - Node `^24.22.3 || >=26.13.1`(与 dsh 运行时一致;不再支持 Node 22 及更早版本)。
@@ -273,9 +273,9 @@ providers:
 
 ## 宿主兼容性
 
-本插件跟随 DSH 的某个世代:**dsh `0.2.3-alpha.2`**(peer 依赖
-`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` 为 `^0.2.3-alpha.2`,
-`@deepseek-ai/cordis` 为 `^4.2.0-alpha.1`)。
+本插件跟随 DSH 的某个世代:**dsh `0.2.3-alpha.3`**(peer 依赖
+`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` 为 `^0.2.3-alpha.3`,
+`@deepseek-ai/cordis` 为 `^4.2.0-alpha.2`)。
 宿主会用**运行中的版本**校验插件的 `@deepseek-ai/dsh*` peer 范围,不满足就直接拒绝加载,
 所以 harness 升级会停用未跟进的插件——对应关系如下:
 

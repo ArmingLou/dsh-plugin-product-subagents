@@ -37,7 +37,7 @@ permission ceiling, and cross-platform process launching.
 
 ## Requirements
 
-- A DeepSeek Harness deployment (web profile) running **dsh `0.2.3-alpha.2`**
+- A DeepSeek Harness deployment (web profile) running **dsh `0.2.3-alpha.3`**
   (the `0.2` line). This release targets the 0.2 subagent/tools seams; on
   dsh `0.1.x` use plugin `0.6.x`.
 - At least one product CLI on `PATH` and authenticated: `claude`, `codex`, or
@@ -415,9 +415,9 @@ the same keys.
 
 ## Host compatibility
 
-This plugin tracks a DSH generation: **dsh `0.2.3-alpha.2`** (peer
-`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` `^0.2.3-alpha.2`,
-`@deepseek-ai/cordis` `^4.2.0-alpha.1`). DSH
+This plugin tracks a DSH generation: **dsh `0.2.3-alpha.3`** (peer
+`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` `^0.2.3-alpha.3`,
+`@deepseek-ai/cordis` `^4.2.0-alpha.2`). DSH
 refuses to load a plugin whose `@deepseek-ai/dsh*` peer ranges do not satisfy
 the *running* version, so a harness upgrade disables an un-updated plugin —
 pair them as follows:

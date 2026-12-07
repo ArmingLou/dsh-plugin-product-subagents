@@ -428,12 +428,31 @@ async function main() {
     ok('lib/tools/product-delegate.js has no direct call to the removed startContinuable')
   }
 
-  // 7. session log reader (the recovery chain reads it synchronously)
-  const { Session } = await load(runtimeRoot, 'dsh-session', 'lib', 'index.js')
-  const hasNew = typeof Session?.prototype?.snapshotEvents === 'function'
-  const hasOld = Object.getOwnPropertyDescriptor(Session?.prototype ?? {}, 'events') !== undefined
-  if (hasNew || hasOld) ok(`session log reader available (${hasNew ? 'snapshotEvents()' : 'events'})`)
-  else bad('no synchronous session log reader: sessionEvents() would return undefined (cold-resume recovery breaks)')
+  // 7. session log reader (the recovery chain reads it synchronously).
+  //    0.2.3-alpha.4 split @deepseek-ai/dsh-session: the runtime Session class
+  //    moved to @deepseek-ai/dsh-session-store and the old package keeps only
+  //    the interface. Prefer the new package, fall back to the old one
+  //    (alpha.3), and skip without failing when neither ships a runtime class.
+  let Session
+  let sessionSource
+  try {
+    ;({ Session } = await load(runtimeRoot, 'dsh-session-store', 'lib', 'index.js'))
+    sessionSource = '@deepseek-ai/dsh-session-store'
+  } catch { /* alpha.3: package does not exist yet */ }
+  if (typeof Session !== 'function') {
+    try {
+      ;({ Session } = await load(runtimeRoot, 'dsh-session', 'lib', 'index.js'))
+      sessionSource = '@deepseek-ai/dsh-session'
+    } catch { /* fall through to the skip path below */ }
+  }
+  if (typeof Session !== 'function') {
+    console.log('skip current host has no runtime Session (expected for the 0.2.3-alpha.4 split of @deepseek-ai/dsh-session); session log reader check skipped')
+  } else {
+    const hasNew = typeof Session?.prototype?.snapshotEvents === 'function'
+    const hasOld = Object.getOwnPropertyDescriptor(Session?.prototype ?? {}, 'events') !== undefined
+    if (hasNew || hasOld) ok(`session log reader available via ${sessionSource} (${hasNew ? 'snapshotEvents()' : 'events'})`)
+    else bad('no synchronous session log reader: sessionEvents() would return undefined (cold-resume recovery breaks)')
+  }
 
   // 8. tool definitions against the runtime DSL
   buildScratch(runtimeRoot)

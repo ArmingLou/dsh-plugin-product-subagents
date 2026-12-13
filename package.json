@@ -36,15 +36,15 @@
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": "^0.2.3-alpha.3"
+    "dsh": ">=0.2.3-alpha.3 <0.4.0-0"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.25.0",
     "zod": "^3.23.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-subagent": "^0.2.3-alpha.3",
-    "@deepseek-ai/dsh-tools": "^0.2.3-alpha.3",
+    "@deepseek-ai/dsh-subagent": ">=0.2.3-alpha.3 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.3-alpha.3 <0.4.0-0",
     "@deepseek-ai/cordis": "^4.2.0-alpha.2"
   },
   "dsh": {

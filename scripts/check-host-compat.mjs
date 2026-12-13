@@ -169,6 +169,14 @@ function pluginSubagentMethods() {
   return methods
 }
 
+/** First existing path from the candidates, or undefined. */
+function readFirstExisting(paths) {
+  for (const path of paths) {
+    if (existsSync(path)) return readFileSync(path, 'utf8')
+  }
+  return undefined
+}
+
 /** Members of the runtime's `SubagentCapabilities` interface, from its shipped d.ts. */
 function capabilityMembersFromDts(runtimeRoot) {
   const path = join(runtimeRoot, 'node_modules', '@deepseek-ai', 'dsh-subagent', 'lib', 'types', 'types.d.ts')
@@ -340,9 +348,10 @@ async function main() {
   else ok('no re-inlined capabilities literal in lib/index.js')
 
   // 5. depthLimit: the advertisement must match how the host really behaves.
-  //    The plugin takes the continuable path (it registers prepareContinuable,
-  //    so startActivation routes to manager.startLocal), and THAT path is where
-  //    the host enforces maxDepth — verified behaviourally below.
+  //    The plugin takes the continuable path (prepareContinuable on 0.2.x,
+  //    `continuable: true` on 0.3.x, both routing to manager.startLocal), and
+  //    THAT path is where the host enforces maxDepth — verified behaviourally
+  //    below.
   const { resolveChildDepth, SubagentDepthError } = subagent
   if (typeof resolveChildDepth !== 'function') {
     bad('dsh-subagent no longer exports resolveChildDepth — the depth contract moved')
@@ -356,10 +365,43 @@ async function main() {
     if (threw) ok('the host enforces maxDepth on the continuable path (resolveChildDepth throws SubagentDepthError)')
     else bad('resolveChildDepth no longer rejects an over-deep child: depthLimit: true must be re-justified before shipping')
   }
-  if (/async prepareContinuable\s*\(/.test(indexSrc)) {
-    ok('the plugin registers prepareContinuable, so startActivation takes manager.startLocal (the maxDepth-enforcing path)')
+  // 5b. the continuable seam itself. dsh 0.3.0-rc.1 REPLACED the
+  //     create-time `SubagentProvider.prepareContinuable()` callback with a
+  //     `continuable: true` declaration plus a host-composed child, so the
+  //     binding moved to the serial `agent/created` listener. Both halves are
+  //     asserted against the INSTALLED runtime: the plugin must declare the
+  //     flag, must bind from agent/created, and must keep the legacy callback
+  //     exactly when the installed host still calls it (0.2.x) — otherwise
+  //     continuable children silently degrade to one-shot `start()`.
+  const subagentDir = join(runtimeRoot, 'node_modules', '@deepseek-ai', 'dsh-subagent')
+  const providerDts = readFirstExisting([
+    join(subagentDir, 'lib', 'types', 'types.d.ts'),
+    join(subagentDir, 'lib', 'types.d.ts'),
+  ]) || ''
+  const hostRuntimeSrc = readFirstExisting([join(subagentDir, 'lib', 'index.js')]) || ''
+  const hostCallsPrepare = /prepareContinuable\s*\?/.test(providerDts) && /provider\.prepareContinuable/.test(hostRuntimeSrc)
+  const hostRoutesOnFlag = /provider\.continuable === true/.test(hostRuntimeSrc)
+  const pluginDeclaresFlag = /continuable:\s*true/.test(indexSrc)
+  const pluginKeepsHook = /async prepareContinuable\s*\(/.test(indexSrc)
+  const pluginBindsOnCreated = /ctx\.on\(\s*'agent\/created'/.test(indexSrc) && /bindContinuableChild\(/.test(indexSrc)
+
+  if (pluginDeclaresFlag) ok('lib/index.js declares continuable: true (0.3.x selects the host-composed continuable path by this flag)')
+  else bad('lib/index.js does not declare continuable: true: on 0.3.x this provider becomes a one-shot start() backend and every continuable child degrades')
+
+  if (pluginBindsOnCreated && existsSync(join(root, 'lib', 'continuable-binding.js'))) {
+    ok('the create-time binding runs from the serial agent/created listener (lib/index.js + lib/continuable-binding.js)')
   } else {
-    bad('the plugin no longer registers prepareContinuable: startActivation would take startExternal, where the host does NOT enforce maxDepth')
+    bad('no agent/created binding listener: on 0.3.x a continuable child would never get a remote product session')
+  }
+
+  if (hostCallsPrepare) {
+    if (pluginKeepsHook) ok(`the installed host still calls provider.prepareContinuable (${runtimeVersion}); the plugin keeps that legacy hook, so continuable children are not degraded`)
+    else bad(`the installed host routes continuable children through provider.prepareContinuable (${runtimeVersion}) and the plugin no longer implements it: every continuable child would silently run as one-shot start()`)
+  } else if (hostRoutesOnFlag) {
+    if (pluginKeepsHook) warn('the plugin still implements prepareContinuable, which this 0.3.x host never calls (dead legacy hook kept for 0.2.x; remove it when 0.2.x support is dropped)')
+    else ok('the installed 0.3.x host has no prepareContinuable: the declaration + agent/created listener are the only binding path')
+  } else {
+    bad('the installed host exposes neither provider.prepareContinuable nor `provider.continuable === true` routing: the continuable seam moved again')
   }
   if (PROVIDER_CAPABILITIES.depthLimit === true) {
     ok('depthLimit is advertised true: the host owns maxDepth enforcement on this provider\'s only path')

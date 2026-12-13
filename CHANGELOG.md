@@ -1,3 +1,33 @@
+## [Unreleased] — dsh 0.3.0 适配
+
+**功能性改造：dsh `0.3.0-rc.1` 移除了 `SubagentProvider.prepareContinuable()`。**
+
+- 0.3.x 的 continuable 缝隙改为「声明 + 宿主自建 child」：provider 声明
+  `continuable: true`，`startActivation` 直接走 `manager.startLocal`，全程不再
+  回调 provider（`@deepseek-ai/dsh-subagent` lib/index.js:3381-3390）。原来
+  `prepareContinuable` 里做的「建 bridge → 写 binding → persistRemote →
+  emitBoundConfigOptions」整体搬到串行的 `agent/created` 监听器：宿主先写好
+  `subagent/descriptor` 再派发该事件，事件在首条 prompt 入队前完成，监听器抛错
+  会让 `agents.create()` 回滚（所以建 bridge 失败是可见错误，不是静默 child）。
+- 新增 `lib/continuable-binding.js`（`bindContinuableChild` /
+  `bridgeNotReadyError` / `PRODUCT_BRIDGE_NOT_READY`）与
+  `lib/host-compat.js` 的 `readSubagentDescriptor()`（在插件侧折叠
+  `subagent/descriptor`，0.2.x 主机不导出 `parseSubagentDescriptor`）。
+- 首轮投递前 bridge 未就绪时**不再静默**：`product_delegate` 在
+  `startActivation` 返回后校验 binding，缺失则 dispose 该 child 并抛
+  `PRODUCT_BRIDGE_NOT_READY`；`product_submit` 遇到同类情形也改报该码，替代原来
+  的“recovery failed”。
+- 兼容：`continuable: true` 与 `prepareContinuable` 并存——0.2.x 主机按方法存在
+  选路并提前绑定，0.3.x 主机只认 `continuable` 声明，监听器用 `bindings.has()`
+  跳过已绑定 child，两条路径不会重复绑定。`engines.dsh` 与 peer
+  `dsh-subagent` / `dsh-tools` 放宽为 `>=0.2.3-alpha.3 <0.4.0-0`，cordis peer
+  保持 `^4.2.0-alpha.2`。
+- `scripts/check-host-compat.mjs` 新增三项断言（`continuable: true` 已声明 /
+  `agent/created` 绑定链路存在 / 按**已安装宿主**的实际选路决定
+  `prepareContinuable` 该留还是该删）；`npm test` 新增
+  `test/continuable-binding.test.js`（创建期绑定、失败不留半绑定、孤儿 child
+  报错并 dispose、descriptor 识别）。
+
 ## [0.7.30] — 2026-11-29
 
 **兼容性跟进：dsh `0.2.3-alpha.3` / cordis `4.2.0-alpha.2`。**

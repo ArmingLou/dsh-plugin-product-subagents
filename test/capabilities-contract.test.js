@@ -65,13 +65,35 @@ const productProvider = (capabilities) => ({ name: 'qodercli', capabilities, inh
 const request = (extra = {}) => ({ prompt: [], parent: {}, signal: new AbortController().signal, ...extra })
 
 /** Register the delegation tool against a fake host and return its definition. */
-function registerDelegate(subagents) {
+/**
+ * Simulate the host's create-time binding: on 0.3.x the plugin's `agent/created`
+ * listener binds the child before `startActivation` resolves, so every fake
+ * start here seeds the binding the same way (otherwise product_delegate
+ * correctly refuses to hand back an unbound childId).
+ */
+function withBinding(subagents, bindings) {
+  const seed = (call) => async (spec) => {
+    const started = await call(spec)
+    if (started && started.childId && !bindings.has(started.childId)) {
+      bindings.set(started.childId, { product: spec.provider, bridge: {}, remote: { id: 'fake' }, settings: undefined })
+    }
+    return started
+  }
+  const wrapped = { ...subagents }
+  if (typeof subagents.startActivation === 'function') wrapped.startActivation = seed(subagents.startActivation)
+  if (typeof subagents.startContinuable === 'function') wrapped.startContinuable = seed(subagents.startContinuable)
+  return wrapped
+}
+
+function registerDelegate(rawSubagents) {
   const registered = []
+  const bindings = new Map()
+  const subagents = withBinding(rawSubagents, bindings)
   const role = { id: 'general', provider: 'acp', permissionMode: 'default', allowDelegation: false, instructions: '' }
   registerProductDelegate(
     { tools: { register: (def) => registered.push(def) }, subagents },
     {
-      bindings: new Map(),
+      bindings,
       bridges: {},
       availability: { acp: { registered: true } },
       providers: { acp: {} },
@@ -144,14 +166,15 @@ test('maxDepth: a caller that omits it keeps working either way', () => {
 })
 
 test('depthLimit: true is justified — the host enforces maxDepth on this provider\'s path', () => {
-  // Registering prepareContinuable is what makes startActivation take
-  // manager.startLocal, the only path that calls resolveChildDepth(parent,
-  // request.maxDepth) and throws SubagentDepthError for an over-deep child. The
-  // plugin itself must NOT keep a second, divergent depth ledger.
+  // Declaring `continuable: true` (0.3.x) / implementing prepareContinuable
+  // (0.2.x) is what makes startActivation take manager.startLocal, the only
+  // path that calls resolveChildDepth(parent, request.maxDepth) and throws
+  // SubagentDepthError for an over-deep child. The plugin itself must NOT keep
+  // a second, divergent depth ledger.
   assert.equal(PROVIDER_CAPABILITIES.depthLimit, true,
     'false would not add safety: it only makes every product provider unreachable when a caller sends maxDepth')
-  assert.match(indexSource(), /async prepareContinuable\s*\(/,
-    'without prepareContinuable the host takes startExternal, where maxDepth is NOT enforced')
+  assert.match(indexSource(), /continuable:\s*true/,
+    'without `continuable: true` a 0.3.x host takes startExternal, where maxDepth is NOT enforced')
   const code = readFileSync(join(root, 'lib', 'index.js'), 'utf8').replace(/\/\/[^\n]*/g, '')
   assert.doesNotMatch(code, /maxDepth/, 'the host owns depth accounting; the plugin must not add its own')
 })

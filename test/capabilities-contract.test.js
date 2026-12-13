@@ -205,7 +205,13 @@ test('product_delegate: prefers startActivation and passes the required delivery
   assert.equal(specs.length, 1)
   assert.equal(specs[0].delivery, 'parent', "0.1.x startContinuable announced the settlement to the parent; 'parent' also keeps the durable persistence this plugin relies on")
   assert.equal(specs[0].provider, 'acp')
-  assert.deepEqual(Object.keys(specs[0]).sort(), ['delivery', 'label', 'provider', 'request', 'signal'])
+  // dsh 0.2.2-rc.2 flattened SubagentActivationSpec: prompt/parent/options now
+  // sit on the spec itself. The plugin sends BOTH shapes so the same call works
+  // on ≤0.2.2-rc.1 (nested `request`) and 0.2.2-rc.2+ (flat fields).
+  assert.ok(specs[0].request && typeof specs[0].request === 'object', 'the nested request is kept for pre-0.2.2-rc.2 hosts')
+  for (const key of ['prompt', 'parent', 'persona', 'toolFilter']) {
+    assert.equal(specs[0][key], specs[0].request[key], `flat ${key} must mirror the nested request field`)
+  }
 })
 
 test('product_delegate: falls back to the pre-0.2.1 name WITHOUT the unknown delivery field', async () => {

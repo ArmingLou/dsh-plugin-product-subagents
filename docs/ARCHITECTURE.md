@@ -108,5 +108,5 @@ Idle disposal releases a settled child's remote session after
 CLI launches go through `lib/run.js` `spawnProduct`/`spawnSyncProduct`, which
 on Windows run `.cmd` shims through `cmd.exe /d /s /c` with verbatim args and
 quote any arg containing spaces or cmd metacharacters. Paths use `join()` and
-`fileURLToPath`. The CI matrix (macOS / Ubuntu / Windows × Node 18/20/22)
+`fileURLToPath`. The CI matrix (macOS / Ubuntu / Windows × Node 24/26)
 runs the test suite on all platforms.

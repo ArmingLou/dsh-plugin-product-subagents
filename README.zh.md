@@ -18,10 +18,10 @@
 
 ## 环境要求
 
-- DeepSeek Harness 部署(web profile),dsh 版本为 **`0.2.0-rc.1`**(即 0.2 线)。
+- DeepSeek Harness 部署(web profile),dsh 版本为 **`0.2.3-alpha.3`**(即 0.2 线)。
   本版本适配 0.2 的 subagent / tools 接口;dsh `0.1.x` 请用插件 `0.6.x`。
 - 至少一个产品 CLI 在 `PATH` 且已登录:`claude`、`codex`,或某个 ACP CLI(`opencode`、`agent`、`cbc`…)。
-- Node ≥ 18。
+- Node `^24.22.3 || >=26.13.1`(与 dsh 运行时一致;不再支持 Node 22 及更早版本)。
 
 可用 `npm run check:host` 对着运行中的 harness 复核安装态(见[宿主兼容性](#宿主兼容性))。
 
@@ -273,14 +273,16 @@ providers:
 
 ## 宿主兼容性
 
-本插件跟随 DSH 的某个世代:**dsh `0.2.x`**(peer 依赖
-`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` 为 `~0.2.0-rc.1`)。
+本插件跟随 DSH 的某个世代:**dsh `0.2.3-alpha.3`**(peer 依赖
+`@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools` 为 `^0.2.3-alpha.3`,
+`@deepseek-ai/cordis` 为 `^4.2.0-alpha.2`)。
 宿主会用**运行中的版本**校验插件的 `@deepseek-ai/dsh*` peer 范围,不满足就直接拒绝加载,
 所以 harness 升级会停用未跟进的插件——对应关系如下:
 
 | dsh 运行版本 | 插件版本 |
 | --- | --- |
-| `0.2.x` | `0.7.x`(本版本) |
+| `0.2.3-alpha.x` | `0.7.29+`(本版本) |
+| `0.2.0`–`0.2.2` | `0.7.x` |
 | `0.1.x` | `0.6.x` |
 
 DSH 升级后,对着运行中的 harness 复核安装态:
@@ -294,8 +296,8 @@ DSH_RUNTIME_ROOT=/path/to/node_modules/@deepseek-ai/dsh npm run check:host
 它会用宿主**自己的**兼容性判定函数校验本 `package.json`,核对插件用到的
 `ctx.subagents` 与会话接口面,并把 6 个插件工具经**运行时那份** `defineTool` 注册一遍。
 其中两个接口面被重点守护:`Session.snapshotEvents()`(冷恢复链路背后的日志读取口)
-与 `ctx.subagents.listChildren()` 条目(dsh 0.2 裁掉了条目的 `activity` /
-`hasChildren`,现由 `lib/host-compat.js` 按宿主自身的驻留规则在本地推导)。
+与子会话目录条目(dsh 0.2.2-rc.2 起为 `ctx.subagents.listDescendants()`;插件只取
+`depth === 1` 的直接子会话,并按宿主自身的驻留规则在本地推导 `activity`)。
 
 ## 开发
 
@@ -305,7 +307,7 @@ npm test        # node:test — 纯逻辑 + fake bridge,不需要 CLI 或密钥
 npm run lint    # 语法检查所有模块
 ```
 
-桥契约、权限模型与新增产品的方式见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。CI 在 macOS / Ubuntu / Windows × Node 18/20/22 上跑测试套件。
+桥契约、权限模型与新增产品的方式见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。CI 在 macOS / Ubuntu / Windows × Node 24/26 上跑测试套件。
 
 > **拿冻结包冒烟时注意：** 交付用的冻结包**不含 `node_modules`**。直接解包跑
 > `node --test` 会因缺依赖得到 `195/16`（缺 `@agentclientprotocol/sdk` / `zod`）；

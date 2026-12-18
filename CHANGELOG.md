@@ -28,6 +28,72 @@
   `test/continuable-binding.test.js`（创建期绑定、失败不留半绑定、孤儿 child
   报错并 dispose、descriptor 识别）。
 
+### 权限：逐路径并集（v0.7.30 语义）与终审 fail-closed 修订
+
+- **并集语义**（`lib/permission-rules.js` 的 `evaluateRuleSources`）：不再要求
+  「单条规则覆盖全部请求路径」；每条请求路径被任一规则覆盖即从待授权集合中扣除，
+  剩余为空才放行，`uncovered` 只保留真正未覆盖的路径（面板只展示这部分）。
+  `B6` 的 `cd sub && cat ../x.txt` 因此由 ask 放宽为 allow（落回工作区）；真正
+  越界的 `../../x.txt` 仍转人工。
+- **返修（终审阻塞 fail-open）**：形状/分段闸门失败的工作区规则**不再贡献覆盖**，
+  除非闸门判出的越界落点已全部出现在请求路径里（可被会话/落盘档判定）；修复
+  `cp --target-directory=../outside`、`cat notes.txt ../*.txt`、`cat --file=/etc/passwd`、
+  `cd <软链> && cat ../x.txt` 被自动放行的回归。保留真实 `shapeGate` 归因。
+- **`cd` 折算校验**（`parseCdSegment` / `resolveCdDir` / `planSegmentCwds`，
+  `lib/command-segments.js`）：目标必须存在、是目录、**可进入**（X_OK 逐级检查）、
+  且没有多余操作数，否则不折算（`cd missing; …`、`cd sub extra; …`、
+  `chmod 000 dir; cd dir` fail-closed）。无 session cwd 时绝对 `cd` 仍可折算。
+- **子 shell 语义**：`|` 两侧与 **以 `&` 结尾的整条 AND-OR 列表**（`a && b &`）
+  里的 `cd` **不得延续**到后续段（`cd sub | cat ../x.txt`、`cd sub && echo a & cat
+  ../x` 由 allow 修正为 ask）；`;` / `&&` / `||` / 换行组成的非后台列表仍延续。
+  提取层、形状闸门、`executeScopeOf` 共用 `planSegmentCwds` 单点口径。
+- **选项取值即路径**：闸门与提取层共用 `tokenPathValue`——`--file=/etc/passwd`、
+  `--target-directory=../outside`、粘连短选项 `-t../outside` / `-o../a.out` /
+  `-cf../out.tar` 都按取值解析：长选项取**第一个** `=`（`--file=/etc/a=b` 保留
+  `/etc/a=b`），短选项优先粘连路径（`-o../a=b` 保留 `../a=b`），普通路径里的 `=`
+  不剥离（`/etc/a=b.txt` 仍是完整路径）。修复整条 token 被 resolve 成
+  `<ws>/-t../…` 假区内路径导致的绕过（v0.7.28 起既有漏洞）。
+- **续行归一**（`lib/command-segments.js` 的 `normalizeSegments`）：`&&` / `||` / `|`
+  后的换行是 shell 续行，不结束 AND-OR 列表、不破坏管道语义
+  （`cd sub &&⏎true & cat ../x`、`true |⏎cd sub && cat ../x` 由 allow 修正为 ask）；
+  `&` 后换行仍保留后台列表边界（`cd sub &⏎cat ../x`）。
+- **`|&` 与 `&>`**：`|&` 按管道处理（不是 `|` + 后台 `&`）；`&>` / `&>>` 作为
+  重定向留在段内，不再误切成后台列表（`cd sub &> /dev/null && cat ../x` 恢复 allow）。
+- **粘连短选项的裸 `..`**：`-t..`、`-C..`、`make -C..` 的取值按路径判定（此前
+  `tokenPathValue` 只认 `../`/`./`/分隔符，整条 `-C..` 被跳过 ⇒ 越界漏判）。
+- **转义/正则文本**：POSIX 下 `grep "foo\|bar"`、`sed 's/a\|b/x/p'` 不再被当成
+  "判不出路径"而误弹；仅 `..\x` / `.\x` / UNC 形态保留 fail-closed。
+- **残片收窄（第 5 轮终审）**：`isBackslashFragment` 只把**裸词**尾 `\`
+  （`NoteFromClearErr\`）当转义残片；含 `/`、`~`、`..` 的尾 `\` token 是真实路径
+  客体，先经 `stripTrailingBackslashEscape` 剥成原路径再判定。
+  `cat /etc/passwd\`、`cat ~/.ssh/id_rsa\`、`head -1 ../x/Makefile\`、
+  `ls /Library/Application\ Support/` 不再被整条丢弃（paths:[]）而自动放行。
+- **逻辑行归一（第 5 轮终审）**：切段前先删词首 `#` 注释到行尾、拼接未转义
+  `\`+换行（单引号内除外）。`cd sub && # c` ⏎ `true & cat ../x` 与
+  `cd sub && \` ⏎ `true & cat ../x` 的 `&` 后台列表不再逃逸（ask）。
+- **分组深度（第 5 轮终审）**：`planSegmentCwds` 维护 `(` / `{` 深度，组内与
+  花括号组管道左的 `cd` 不写回主 shell，组结束（`}` / `)` 关闭）恢复主目录：
+  `(\ncd sub\n); cat ../x`、`{\ncd sub\n} | cat ../x`、
+  `cd sub && (\ntrue\n) & cat ../x` 由 allow 修正为 ask；`listEndsWithAmp` 也不再
+  把组内换行当列表结束。
+- **裸 `.` / `..`**：`ls ..`、`grep -rn x ..` 现在会提取并按父目录判定（HEAD 漏判、
+  曾可自动放行）；`. ` 落在工作区内照常放行，`..` 越界转人工。
+- **Windows 路径**：`PATH_TOKEN_RE` / `SEGMENT_TOKEN_RE` 不再把 `C:\…` 按 `:` 切碎；
+  `hasPathSeparator` 与 `isBackslashFragment` 均平台感知（win32 的 `dir\` 是相对
+  目录，POSIX 下才按转义残片丢弃）。修复 `cat C:\Users\x` / `cat ..\outside\f`。
+- **授权范围**：`permission-pending.paths`（面板展示）与 legacy（客户端未回传
+  `paths`）的 `allow-session` / `allow-always` 都只使用 `uncovered`/已展示路径，
+  不再写入被规则覆盖的区内路径；`allow-always` 的 `expand` 仍沿用既有"文件取父目录"规则。
+- 新增回归：`test/workspace-command-scope.test.js` 的 F1–F37（含 `|`/`&`、`chmod 000`、
+  粘连短选项、叠加工作区宽规则、disk allowlist 原始现场、尾 `\` 路径形态、
+  注释/反斜杠续行、多行子 shell/花括号组）、
+  `test/permission-handler-wiring.test.js` 的「legacy 部分覆盖」。
+- **已知取舍**：`mkdir -p newdir && cd newdir && …`、`git clone … && cd <新目录> && …`
+  仍会弹窗——cd 目标在命令开始时不存在，静态无法确认命令内是否成功创建；
+  保守 fail-closed（宁可多问一次，F32 已钉住该行为）。
+- **测试并发**：`npm test` 默认并发下既有 G3 性能阈值（`test/dangerous-commands.test.js`
+  的 400ms）偶发抖动；与本次权限改动无关，`--test-concurrency=4` 稳定通过。
+
 ## [0.7.30] — 2026-11-29
 
 **兼容性跟进：dsh `0.2.3-alpha.3` / cordis `4.2.0-alpha.2`。**
@@ -83,7 +149,7 @@
 
 1. 按 `&&` `||` `;` `|` 换行**切段**（`lib/command-segments.js`，保留分隔符；
    引号内不切、换行一律切且重置引号，与 `dangerous-commands.js` 的 `splitSubCommands` 同口径）；
-2. 逐段把路径 token 用**该段的生效目录**（含前面的 `cd` 链，`foldCdTarget` 与
+2. 逐段把路径 token 用**该段的生效目录**（含前面的 `cd` 链，`planSegmentCwds` / `resolveCdDir` 与
    `executeScopeOf` 共用同一实现）做 `path.resolve` 归一化，再判是否落在工作区子树内
    （`resolveRealPath`，软链按真身判，与路径档同源）；
 3. **所有段的全部路径 token 都在工作区内** ⇒ 工作区档放行（`via: 'segment'`）；

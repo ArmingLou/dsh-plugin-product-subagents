@@ -1,7 +1,8 @@
 // v0.7.9 追加1/2/3：统一权限规则评估器（lib/permission-rules.js）的表格驱动单测。
 //
 // 覆盖用户点名的每一行判定表：目录子树命中、父目录写入、`..` 越界、软链出界、
-// 工具档同 cwd 任意路径、异 cwd 不命中、跨产品不命中、部分覆盖不自动放行、
+// 工具档同 cwd 任意路径、异 cwd 不命中、跨产品不命中、单条规则部分覆盖不单独命中
+// （但 v0.7.29 起跨规则逐路径并集可以拼凑放行）、
 // 危险命令例外（危险门本身在 test/dangerous-commands.test.js 与接线用例里覆盖）。
 //
 // 文件系统边界用例（软链）用 mkdtemp 真建目录，**不碰用户真实 ~/.dsh**；
@@ -66,11 +67,53 @@ describe('v0.7.9 统一评估器：paths = 目录子树', () => {
     assert.deepEqual(r.uncovered, ['/Users/arming/.ssh/id_rsa'])
   })
 
-  it('每条规则各自收口：不同规则各覆盖一半 ⇒ 仍不放行', () => {
+  // v0.7.29【并集语义】：用户裁定「存在规则中可以覆盖的请求路径就可以减去，
+  // 一直减到没有才通过」。旧语义（单条规则必须全覆盖）会让「工作区 + 已授权外部
+  // 目录」的混合请求永远弹窗——每条规则都只覆盖一半。
+  it('跨规则逐路径并集：不同规则各覆盖一半 ⇒ 放行', () => {
     const v = evaluateRuleSources([
       { tier: 'disk', rules: [{ cwd: null, paths: ['/proj/a'] }, { cwd: null, paths: ['/proj/b'] }] },
     ], { paths: ['/proj/a/x.txt', '/proj/b/y.txt'] })
-    assert.equal(v.allowed, false, '评估按"单条规则覆盖全部请求路径"判定，不跨规则拼凑')
+    assert.equal(v.allowed, true, '两条规则各覆盖一条路径，并集已覆盖全部 ⇒ 应放行')
+    assert.equal(v.tier, 'union', '跨规则拼凑时归因到 union')
+    assert.deepEqual(v.covered, ['/proj/a/x.txt', '/proj/b/y.txt'])
+    assert.deepEqual(v.uncovered, [])
+  })
+
+  it('并集：工作区档 + 外部 allowlist 档各覆盖一部分 ⇒ 放行', () => {
+    const v = evaluateRuleSources([
+      { tier: 'disk', rules: [{ cwd: '/proj', paths: ['/ext'] }] },
+      { tier: 'workspace', rules: workspaceRuleOf('/proj') },
+    ], { cwd: '/proj', paths: ['/proj/src/a.js', '/ext/b.txt'] })
+    assert.equal(v.allowed, true, '工作区 + 已授权外部目录的混合请求不得再弹窗')
+    assert.equal(v.tier, 'union')
+  })
+
+  it('并集后仍有剩余 ⇒ 不放行，uncovered 只报真正剩余的路径', () => {
+    const v = evaluateRuleSources([
+      { tier: 'disk', rules: [{ cwd: null, paths: ['/proj/a'] }] },
+      { tier: 'workspace', rules: [{ cwd: null, paths: ['/proj/b'] }] },
+    ], { cwd: '/proj', paths: ['/proj/a/x.txt', '/proj/b/y.txt', '/etc/hosts'] })
+    assert.equal(v.allowed, false)
+    assert.deepEqual(v.covered, ['/proj/a/x.txt', '/proj/b/y.txt'])
+    assert.deepEqual(v.uncovered, ['/etc/hosts'], '面板只应列出真正未被覆盖的路径')
+  })
+
+  it('cwd 不匹配的规则不参与并集（不得跨项目借覆盖）', () => {
+    const v = evaluateRuleSources([
+      { tier: 'disk', rules: [{ cwd: '/other', paths: ['/proj/a'] }] },
+      { tier: 'disk', rules: [{ cwd: '/proj', paths: ['/proj/b'] }] },
+    ], { cwd: '/proj', paths: ['/proj/a/x.txt', '/proj/b/y.txt'] })
+    assert.equal(v.allowed, false)
+    assert.deepEqual(v.covered, ['/proj/b/y.txt'], 'cwd 不匹配的规则一条路径都不该贡献')
+    assert.deepEqual(v.uncovered, ['/proj/a/x.txt'])
+  })
+
+  it('cwd 不匹配的工作区规则也不得借覆盖', () => {
+    const v = evaluateRuleSources([
+      { tier: 'workspace', rules: workspaceRuleOf('/other') },
+    ], { cwd: '/proj', commandText: 'cat /proj/a.txt', paths: ['/proj/a.txt'] })
+    assert.equal(v.allowed, false, 'workspace 规则的 cwd 与请求 cwd 不同时不得参与')
   })
 
   it('请求没有任何路径 ⇒ 路径档永不命中（fail-closed）', () => {

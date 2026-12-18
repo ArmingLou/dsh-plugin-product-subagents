@@ -17,7 +17,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { extractPaths, extractStructuredPaths, scanPathsLoose, scanExecuteCommandPaths, classifyPathToken, isJunkPathToken, executeScopeOf } from '../lib/bridges/acp.js'
+import { extractPaths, extractStructuredPaths, filterPseudoFs, scanPathsLoose, scanExecuteCommandPaths, classifyPathToken, isJunkPathToken, executeScopeOf } from '../lib/bridges/acp.js'
 import { evaluateRuleSources, workspaceRuleOf } from '../lib/permission-rules.js'
 import { expandPathsWithParents } from '../lib/allowlist.js'
 
@@ -950,7 +950,9 @@ describe('v0.7.9 第六轮裁定：信封边界（rawInput/arguments 下数组�
 
     it('写裸设备 /dev/sda → 不产出路径', () => {
       assert.deepEqual(paths('echo x > /dev/sda'), [])
-      assert.deepEqual(paths('dd if=/etc/hosts of=/dev/disk2'), [])
+      // v0.7.29：选项取值现在按路径解析（与闸门同源）——`of=/dev/disk2` 仍是伪设备
+      // 被过滤；`if=/etc/hosts` 是真实读取客体，应当进 paths。
+      assert.deepEqual(paths('dd if=/etc/hosts of=/dev/disk2'), ['/etc/hosts'])
     })
 
     it('读 /dev/null 同样不产出路径', () => {
@@ -1334,6 +1336,94 @@ describe('v0.7.25 B1：提取层/生效目录的方向性（fail-closed）', () 
     } finally {
       process.chdir(prev)
       fs.rmSync(fake, { recursive: true, force: true })
+    }
+  })
+})
+
+// ────────────────────────────────────────────────────────────────────────────
+// v0.7.29：`cd <dir> && …` 之后的相对路径按 **cd 目标** 解析（不再一律用 session cwd）。
+// 现场：`cd /…/console && grep -rn foo server/service/app/` 被按工作区 cwd 解析成
+// 工作区路径 ⇒ 与 allowlist 里的 console 路径混成"半覆盖" ⇒ 每轮弹授权球。
+// ────────────────────────────────────────────────────────────────────────────
+describe('v0.7.29 cd 相对路径解析 / grep 反斜杠残片', () => {
+  let ws
+  let console
+  before(() => {
+    ws = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cd-ws-'))
+    console = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cd-console-'))
+    fs.mkdirSync(path.join(ws, 'sub'))
+    fs.writeFileSync(path.join(ws, 'sub', 'rel.txt'), 'x\n')
+    fs.mkdirSync(path.join(console, 'server', 'service', 'app'), { recursive: true })
+    fs.writeFileSync(path.join(console, 'server', 'service', 'app', 'x.go'), 'x\n')
+  })
+  after(() => {
+    fs.rmSync(ws, { recursive: true, force: true })
+    fs.rmSync(console, { recursive: true, force: true })
+  })
+
+  it('cd 之后的相对路径按 cd 目标解析', () => {
+    const got = scanExecuteCommandPaths(
+      { kind: 'execute', rawInput: { command: 'cd sub && cat rel.txt' } },
+      { cwd: ws },
+    )
+    assert.deepEqual(got, [path.join(ws, 'sub', 'rel.txt')], '相对路径仍按 session cwd 解析了')
+  })
+
+  it('多段命令：绝对 cd 目标之后的相对路径落在该目录下', () => {
+    const command = `cd ${console} && grep -rn "func useAicalc" server/service/app/`
+    const got = scanExecuteCommandPaths({ kind: 'execute', rawInput: { command } }, { cwd: ws })
+    assert.ok(
+      got.includes(path.join(console, 'server', 'service', 'app')),
+      `相对目录未按 cd 目标解析（实际 ${JSON.stringify(got)}）`,
+    )
+    assert.ok(!got.some((p) => p.startsWith(ws)), '不得再产出 session cwd 下的假路径')
+  })
+
+  it('grep 反斜杠残片按平台处理，真实操作数照常提取', () => {
+    // 建真实文件，证明"残片处理不影响同一条命令里真正的路径客体"。
+    fs.writeFileSync(path.join(ws, 'NoteFromClearErr'), 'x\n')
+    const got = scanExecuteCommandPaths(
+      { kind: 'execute', rawInput: { command: 'grep -rn func NoteFromClearErr\\ server/service/app/' } },
+      { cwd: ws },
+    )
+    if (process.platform === 'win32') {
+      // win32 下 `NoteFromClearErr\` 是目录路径（尾随分隔符），不是转义残片。
+      assert.ok(got.includes(path.join(ws, 'NoteFromClearErr')), `win32 下目录路径被误删（${JSON.stringify(got)}）`)
+    } else {
+      assert.ok(!got.some((p) => p.includes('NoteFromClearErr')), `POSIX 反斜杠残片被当成路径（${JSON.stringify(got)}）`)
+    }
+    assert.ok(got.includes(path.join(ws, 'server', 'service', 'app')), `真实操作数被残片逻辑误删（${JSON.stringify(got)}）`)
+  })
+
+  it('v0.7.31 路径形态的尾 `\\` 按真实操作数提取（不得整条丢弃）', () => {
+    // 终审 fail-open：真实 bash 读入时会剥离行尾 `\`，`head -1 ../<outside>/f\` 读的是
+    // ../<outside>/f。旧实现把它当"转义残片"整条跳过 ⇒ paths:[] ⇒ 工作区档自动放行。
+    const command = `head -1 ${path.join(console, 'server', 'service', 'app', 'x.go')}\\`
+    const got = scanExecuteCommandPaths({ kind: 'execute', rawInput: { command } }, { cwd: ws })
+    assert.ok(
+      got.includes(path.join(console, 'server', 'service', 'app', 'x.go')),
+      `路径形态的尾反斜杠被当残片丢弃（实际 ${JSON.stringify(got)}）`,
+    )
+    const rel = scanExecuteCommandPaths({ kind: 'execute', rawInput: { command: 'cat sub/rel.txt\\' } }, { cwd: ws })
+    assert.ok(rel.includes(path.join(ws, 'sub', 'rel.txt')), `相对路径形态的尾反斜杠被丢弃（实际 ${JSON.stringify(rel)}）`)
+  })
+
+  it('出口过滤器对结构化来源：残片判定平台感知', () => {
+    // 结构化来源同样经过 `filterPseudoFs`；`C:\\Users\\x` 是合法路径，不能因为
+    // 含反斜杠被当残片丢掉（win32 实机上就是真实 file_path 形态）。
+    assert.deepEqual(filterPseudoFs(['C:\\Users\\x']), ['C:\\Users\\x'], 'Windows 盘符路径不得被当残片')
+    if (process.platform === 'win32') {
+      assert.deepEqual(filterPseudoFs(['/tmp/NoteFromClearErr\\']), ['/tmp/NoteFromClearErr\\'], 'win32 下尾随反斜杠是目录分隔符')
+    } else {
+      // v0.7.31【终审】：残片收窄为**裸词**。含 `/` 的尾 `\` 是路径客体，丢弃会把
+      // 越界路径从请求集合里抹掉（fail-open）；只有 `NoteFromClearErr\` 这类裸词才丢。
+      assert.deepEqual(
+        filterPseudoFs(['/tmp/NoteFromClearErr\\']),
+        ['/tmp/NoteFromClearErr\\'],
+        'POSIX 下含 `/` 的尾反斜杠是路径客体，不得当残片丢弃',
+      )
+      assert.deepEqual(filterPseudoFs(['NoteFromClearErr\\']), [], '裸词尾反斜杠才是转义残片')
+      assert.deepEqual(filterPseudoFs(['../x/Makefile\\']), ['../x/Makefile\\'], '结构化相对路径的尾反斜杠不是残片')
     }
   })
 })

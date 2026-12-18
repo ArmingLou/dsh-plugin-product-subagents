@@ -14,7 +14,7 @@
 //   R7  非执行类、无路径的请求（web_search 之类）⇒ 仍然弹（本放宽只针对执行类命令）。
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +23,7 @@ import { createPendingRegistry, createSessionRules, permissionCategoryKey, resol
 import { dangerousExecuteMatch } from '../lib/dangerous-commands.js'
 import { evaluateRuleSources, inferredDirs, planGrantWrites, segmentScopeOf, suggestedDirs, workspaceRuleOf } from '../lib/permission-rules.js'
 import { executeScopeOf, extractPaths, scanPathsLoose } from '../lib/bridges/acp.js'
+import { hasPathSeparator, isBackslashFragment, resolveCdDir } from '../lib/command-segments.js'
 import { createUnknownSessionTracker } from '../lib/unknown-session-tracker.js'
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -59,7 +60,7 @@ function bindingsOf(cwd) {
   return new Map([[CHILD, { product: 'codebuddy', remote: { sessionId: ACP_SESSION }, cwd, parentSessionId: PARENT }]])
 }
 
-function harness(cwd, seed = null) {
+function harness(cwd, seed = null, userRules = []) {
   const events = []
   const logs = []
   const quiet = { log: (m) => logs.push(String(m)), warn: (m) => logs.push(String(m)), error: (m) => logs.push(String(m)) }
@@ -100,7 +101,7 @@ function harness(cwd, seed = null) {
     createUnknownSessionTracker({ windowMs: 30000, threshold: 3, maxEntries: 100 }),
     new Set(),
     sessionRules,
-    () => [],    () => false,
+    () => userRules,    () => false,
     () => {},
     () => ({ ok: true, count: 1 }),
     quiet,
@@ -147,6 +148,9 @@ writeFileSync(path.join(WORKSPACE, 'notes.txt'), 'x\n')
 writeFileSync(path.join(WORKSPACE, 'test', 'a.test.js'), 'x\n')
 const OUTSIDE = mkdtempSync(path.join(os.tmpdir(), 'ws-outside-'))
 writeFileSync(path.join(OUTSIDE, 'secret.txt'), 'x\n')
+// v0.7.29：第二条外部目录 —— "多条 allowlist 规则各覆盖一部分"的并集用例需要。
+const OUTSIDE2 = mkdtempSync(path.join(os.tmpdir(), 'ws-outside2-'))
+writeFileSync(path.join(OUTSIDE2, 'other.txt'), 'x\n')
 
 /**
  * 跑一条命令，返回 { result, pending }；未决时用「拒绝」收拾掉挂起的 promise。
@@ -158,7 +162,7 @@ writeFileSync(path.join(OUTSIDE, 'secret.txt'), 'x\n')
  */
 async function run(command, frame = execFrame(command), opts = {}) {
   const cwd = typeof opts.cwd === 'string' && opts.cwd ? opts.cwd : WORKSPACE
-  const h = harness(cwd, opts.seed || null)
+  const h = harness(cwd, opts.seed || null, opts.userRules || [])
   const paths = extractPaths(frame, { cwd })
   const promise = h.permissionHandler({ product: 'codebuddy', sessionId: ACP_SESSION, description: command, toolCall: frame, paths })
   const first = await Promise.race([promise, new Promise((r) => setTimeout(() => r('__pending__'), 80))])
@@ -336,7 +340,7 @@ describe('形状闸门：正文出现 `../` / `$VAR` 时工作区默认档不参
 //   ① `PATH_RE` 只认绝对路径 ⇒ 相对/无路径命令提取为空 ⇒ 工作区档无判据；
 //   ② 形状闸门（`unsafeShapeOf`）把 multi-command / pipe-to-interpreter 一刀切转人工。
 // 修法：`segmentScopeOf(commandText, cwd)` —— 按 `&&` `||` `;` `|` 换行切段，
-// 逐段用**该段生效目录**（含前面 `cd` 链，`foldCdTarget` 与 `executeScopeOf` 同一实现）
+// 逐段用**该段生效目录**（含前面 `cd` 链，`planSegmentCwds` 与 `executeScopeOf` 同一实现）
 // 归一化每一个路径 token，**全部在 workspace 子树内**才放行。
 // 本组同时钉住"不许为了少弹窗而放开"的那批形态（内联代码执行、通配符越界、
 // 变量展开、相对越界、管道到解释器）。
@@ -471,6 +475,11 @@ writeFileSync(path.join(WS2, 'package.json'), '{}\n')
 /** 会话规则：登记一个目录（expand:false＝用户声明的是目录，不再补父目录） */
 const seedDir = (dir) => (rules) => rules.add(PARENT, [dir], null, WS2, { expand: false })
 
+/** v0.7.29：登记多条目录规则（可指定规则 cwd，用于 cwd 不匹配用例） */
+const seedDirs = (dirs, cwd = WORKSPACE) => (rules) => {
+  for (const dir of dirs) rules.add(PARENT, [dir], null, cwd, { expand: false })
+}
+
 describe('v0.7.28 追加 B：相对越界操作数进 paths + 手动登记目录可覆盖', () => {
   it('B1 `cat package.json ../../package.json` + 会话规则登记上级目录 ⇒ allow', async () => {
     const cmd = 'cat package.json ../../package.json'
@@ -512,10 +521,20 @@ describe('v0.7.28 追加 B：相对越界操作数进 paths + 手动登记目录
     assert.equal(no.pending.length, 1, '只登记工作区内目录不得放行越界操作数（半覆盖）')
   })
 
-  it('B6 `cd sub && cat ../x.txt`（cd 链）⇒ ask（算不准，保守转人工）', async () => {
+  // v0.7.29：相对路径改为按**段生效目录**（cd 目标）解析后，`cd sub && cat ../x.txt`
+  // 的落点就是工作区根，落在授权范围内 ⇒ 应当放行（旧断言要求弹窗，属于修正前的
+  // "算不准"保守行为）。真正越界的 `../../x.txt` 仍然必须询问。
+  it('B6 `cd sub && cat ../x.txt`（cd 链 + 落回工作区）⇒ allow', async () => {
     const cmd = 'cd sub && cat ../x.txt'
     const r = await run(cmd, execFrame(cmd), { cwd: WS2 })
-    assert.equal(r.pending.length, 1, 'cd 链 + `..` 的落点不得被静态判定放行')
+    assert.equal(r.result, 'allow', `cd 相对路径落回工作区却仍弹窗（paths=${JSON.stringify(r.paths)}）`)
+    assert.equal(r.pending.length, 0)
+  })
+
+  it('B6b `cd sub && cat ../../x.txt`（cd 链 + 越界）⇒ ask', async () => {
+    const cmd = 'cd sub && cat ../../x.txt'
+    const r = await run(cmd, execFrame(cmd), { cwd: WS2 })
+    assert.equal(r.pending.length, 1, 'cd 后的相对路径越出工作区时仍必须询问')
   })
 
   it('B7 `cat ${HOME}/x`（变量）⇒ ask（B1 的教训仍在）', async () => {
@@ -526,10 +545,366 @@ describe('v0.7.28 追加 B：相对越界操作数进 paths + 手动登记目录
   })
 })
 
+// ────────────────────────────────────────────────────────────────────────────
+// v0.7.29【用户裁定 · 逐路径并集】：授权判定不再要求"单条规则覆盖全部请求路径"。
+// 现场：工作区 `/…/suansuan-hot-fix` + 已 allowlist 的 `/…/console`（cd 目标）混合时，
+// 工作区规则只覆盖工作区那部分、allowlist 只覆盖 console 那部分，任何单条规则都
+// 只有"半覆盖" ⇒ 每轮弹球。正确语义：逐路径减去任一规则能覆盖的部分，减完即通过。
+// ────────────────────────────────────────────────────────────────────────────
+describe('v0.7.29 逐路径并集：跨规则/跨来源拼凑覆盖', () => {
+  it('U1 工作区路径 + 已 allowlist 的外部目录 ⇒ allow、无 pending', async () => {
+    const cmd = `cat notes.txt ${path.join(OUTSIDE, 'secret.txt')}`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE]) })
+    assert.equal(r.result, 'allow', `混合授权来源未拼凑放行（paths=${JSON.stringify(r.paths)}）`)
+    assert.equal(r.pending.length, 0)
+  })
+
+  it('U2 两条规则各覆盖一部分路径 ⇒ allow', async () => {
+    const cmd = `cat ${path.join(OUTSIDE, 'secret.txt')} ${path.join(OUTSIDE2, 'other.txt')}`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE, OUTSIDE2]) })
+    assert.equal(r.result, 'allow', `两条规则各覆盖一条路径时未放行（paths=${JSON.stringify(r.paths)}）`)
+    assert.equal(r.pending.length, 0)
+  })
+
+  it('U3 仍有未覆盖路径 ⇒ 弹球，且 pending.paths / suggestedDirs 只列剩余', async () => {
+    const cmd = `cat ${path.join(OUTSIDE, 'secret.txt')} ${path.join(OUTSIDE2, 'other.txt')}`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE]) })
+    assert.equal(r.pending.length, 1)
+    assert.deepEqual(r.pending[0].paths, [path.join(OUTSIDE2, 'other.txt')], '已覆盖路径不得再出现在授权面板')
+    assert.deepEqual(r.pending[0].suggestedDirs, [OUTSIDE2], '预填目录也只应来自剩余未覆盖路径')
+  })
+
+  it('U4 cwd 不匹配的规则不参与并集（不得跨项目借覆盖）⇒ 仍弹', async () => {
+    const cmd = `cat ${path.join(OUTSIDE, 'secret.txt')}`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE], path.join(os.tmpdir(), 'ws-other-cwd')) })
+    assert.equal(r.pending.length, 1, '规则 cwd 与请求 cwd 不同时不得覆盖路径')
+  })
+})
+
+// ────────────────────────────────────────────────────────────────────────────
+// v0.7.29【终审 fail-closed】第一轮并集实现的 regression：形状闸门已经判出"落点
+// 在工作区外"，但提取层**没收下**那个越界 token（`--file=` 前缀、通配符、失败的
+// `cd` 折算…），于是并集只剩区内路径被覆盖 ⇒ 自动放行。下面每条命令在修复前都
+// 实测 ALLOW 且无 pending，必须全部钉成 ASK。
+// ────────────────────────────────────────────────────────────────────────────
+describe('v0.7.29 终审 fail-closed：闸门失败不得靠"只覆盖了区内路径"放行', () => {
+  const outsideName = path.basename(OUTSIDE)
+
+  it('F1 `cp --target-directory=../<outside> notes.txt` ⇒ ask', async () => {
+    const cmd = `cp --target-directory=../${outsideName} notes.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `--target-directory 的越界目标被吞后放行（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F2 `cat notes.txt ../<outside>/*.txt` ⇒ ask（通配符越界）', async () => {
+    const cmd = `cat notes.txt ../${outsideName}/*.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `越界 glob 没进 paths 时不得凭区内路径放行（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F3 `cat --file=/etc/passwd` ⇒ ask（选项取值越界）', async () => {
+    const cmd = 'cat --file=/etc/passwd'
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `--file= 的越界取值被当成区内相对路径（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F4 `cd <指向外部的软链> && cat ../x.txt` ⇒ ask（软链逃逸）', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Windows 创建目录软链需要开发者模式/管理员权限，本用例不具可移植性')
+      return
+    }
+    const link = path.join(WORKSPACE, 'link-out')
+    try { symlinkSync(OUTSIDE, link, 'dir') } catch (err) {
+      // 显式跳过：静默 return 会被 CI 记成通过，掩盖平台能力缺失。
+      t.skip(`平台不支持软链：${err && err.message ? err.message : err}`)
+      return
+    }
+    const cmd = 'cd link-out && cat ../x.txt'
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `cd 软链逃逸后相对路径落点被判成工作区内（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F5 `cd missing; cat ../<outside>/secret.txt` ⇒ ask（cd 失败不得拿失败目标当基准）', async () => {
+    const cmd = `cd missing; cat ../${outsideName}/secret.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `失败的 cd 被折算成基准，越界路径被伪装成区内（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F6 `cd sub extra; cat ../<outside>/secret.txt` ⇒ ask（多余操作数 ⇒ cd 失败）', async () => {
+    const cmd = `cd sub extra; cat ../${outsideName}/secret.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `cd 多操作数在 shell 里失败，不得用它折算相对路径（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F7 Windows 盘符路径 `cat C:\\Users\\x` ⇒ ask（分录不得按 `:` 切掉盘符）', async () => {
+    const cmd = 'cat C:\\Users\\x'
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `盘符被切成 \\Users\\x 后绕过授权（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F8 Windows 反斜杠相对越界 `cat ..\\outside\\f` ⇒ ask', async () => {
+    const cmd = 'cat ..\\outside\\f'
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `POSIX 宿主上反斜杠被当成普通字符，形状闸门误判为区内（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F9 平台感知：win32 下反斜杠是分隔符，POSIX 下不是（辅助函数口径）', () => {
+    assert.equal(hasPathSeparator('..\\outside\\f', 'win32'), true, 'win32 必须把 \\ 当分隔符')
+    assert.equal(hasPathSeparator('..\\outside\\f', 'linux'), false, 'POSIX 下 \\ 是转义符')
+    assert.equal(hasPathSeparator('C:\\Users\\x', 'linux'), true, '盘符形态在任何平台都按 Windows 路径识别')
+    assert.equal(hasPathSeparator('a/b', 'linux'), true, '/ 恒为分隔符')
+  })
+
+  it('F10 cd 目标不存在 ⇒ resolveCdDir 返回 null（不折算）', async () => {
+    assert.equal(resolveCdDir(WORKSPACE, 'missing'), null, '不存在的目录不得作为生效目录')
+    assert.equal(resolveCdDir(WORKSPACE, 'notes.txt'), null, '文件不是目录，不得作为生效目录')
+    assert.equal(resolveCdDir(WORKSPACE, 'sub'), path.join(WORKSPACE, 'sub'), '存在的子目录正常折算')
+  })
+
+  // v0.7.29 第二轮终审：`|` / `&` 是子 shell 边界，段首 cd 不得延续到后续段。
+  for (const [label, sep] of [['F11', '|'], ['F12', '&']]) {
+    it(`${label} \`cd sub ${sep} cat ../<outside>/secret.txt\` ⇒ ask（cd 不得跨子 shell 延续）`, async () => {
+      const cmd = `cd sub ${sep} cat ../${outsideName}/secret.txt`
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.pending.length, 1, `${sep} 右侧被错误地按 sub 解析成区内路径（paths=${JSON.stringify(r.paths)}）`)
+    })
+  }
+
+  it('F13 chmod 000 的目录不可进入 ⇒ cd 失败 fail-closed ⇒ ask', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Windows 无 POSIX 执行位，chmod 000 / X_OK 语义不适用')
+      return
+    }
+    const locked = path.join(WORKSPACE, 'locked-dir')
+    mkdirSync(locked)
+    chmodSync(locked, 0o000)
+    try {
+      if (process.getuid && process.getuid() === 0) {
+        t.skip('root 不受目录权限限制，无法复现 EACCES')
+        return
+      }
+      const cmd = 'cd locked-dir; cat ../notes.txt'
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.pending.length, 1, `不可进入目录仍被折算成生效目录（paths=${JSON.stringify(r.paths)}）`)
+      assert.equal(resolveCdDir(WORKSPACE, 'locked-dir'), null, 'X_OK 未通过时不得折算')
+    } finally {
+      chmodSync(locked, 0o755)
+    }
+  })
+
+  // v0.7.28 起既有漏洞：粘连短选项的后缀路径被整条 token resolve 成区内假路径。
+  for (const [label, cmd] of [
+    ['F14', `tar -cf../${outsideName}/out.tar notes.txt`],
+    ['F15', `gcc -o../${outsideName}/a.out x.c`],
+    ['F16', `cp -t../${outsideName} notes.txt`],
+  ]) {
+    it(`${label} 粘连短选项 \`${cmd}\` ⇒ ask`, async () => {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.pending.length, 1, `短选项后缀越界被当成区内路径（paths=${JSON.stringify(r.paths)}）`)
+    })
+  }
+
+  // v0.7.29 主要项：叠加一条"工作区宽"授权规则后，F1/F3 仍不得放行。
+  it('F17 F1 + seedDirs([WORKSPACE]) ⇒ 仍 ask（宽规则不得洗白越界选项值）', async () => {
+    const cmd = `cp --target-directory=../${outsideName} notes.txt`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([WORKSPACE]) })
+    assert.equal(r.pending.length, 1, `工作区宽规则把越界的 --target-directory 洗白了（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F18 F3 + seedDirs([WORKSPACE]) ⇒ 仍 ask', async () => {
+    const cmd = 'cat --file=/etc/passwd'
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([WORKSPACE]) })
+    assert.equal(r.pending.length, 1, `工作区宽规则把 --file=/etc/passwd 洗白了（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F19 原始现场：`cd <console> && grep … server/`（console 在 disk allowlist）⇒ tier=disk', async () => {
+    const consoleDir = mkdtempSync(path.join(os.tmpdir(), 'ws-console-'))
+    mkdirSync(path.join(consoleDir, 'server', 'service', 'app'), { recursive: true })
+    writeFileSync(path.join(consoleDir, 'server', 'service', 'app', 'x.go'), 'x\n')
+    try {
+      const cmd = `cd ${consoleDir} && grep -rn "func useAicalc" server/service/app/`
+      const r = await run(cmd, execFrame(cmd), { userRules: [{ cwd: WORKSPACE, paths: [consoleDir] }] })
+      assert.equal(r.result, 'allow', `授权目录场景仍弹窗（paths=${JSON.stringify(r.paths)}）`)
+      assert.equal(r.pending.length, 0)
+      assert.ok(r.logs.some((l) => l.includes('命中用户落盘白名单')), `归因应为 disk 档，实际日志：${JSON.stringify(r.logs)}`)
+    } finally {
+      rmSync(consoleDir, { recursive: true, force: true })
+    }
+  })
+
+  it('F21 无 session cwd 时绝对 cd 仍折算（与注释/CHANGELOG 一致）', () => {
+    const frame = { kind: 'execute', rawInput: { command: `cd ${OUTSIDE} && grep -rn x secret.txt` } }
+    assert.equal(executeScopeOf(frame).cwd, OUTSIDE, '绝对 cd 不依赖 session cwd')
+    assert.ok(
+      extractPaths(frame).includes(path.join(OUTSIDE, 'secret.txt')),
+      'cd 之后的相对路径应落在绝对 cd 目标下（而不是被静默跳过）',
+    )
+  })
+
+  it('F22 `cd sub && echo a & cat ../<outside>/x` ⇒ ask（整条 AND-OR 列表后台化）', async () => {
+    const cmd = `cd sub && echo a & cat ../${outsideName}/secret.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `& 前的整条列表仍在后台子 shell，cd 不得提交（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  // v0.7.29 第三轮：`=` 不再是"无条件取最后一个 = 之后"，而是按选项/普通路径区分。
+  for (const cmd of [
+    'cat /etc/a=b.txt',
+    'cat --file=/etc/a=b',
+    `gcc -o../${outsideName}/a=b x.c`,
+    `cp -t../${outsideName}=1 notes.txt`,
+    `tar -cf../${outsideName}=1/x.tar notes.txt`,
+  ]) {
+    it(`F23 路径中的 = 不得吞掉越界（\`${cmd}\`）⇒ ask`, async () => {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.pending.length, 1, `= 解析吞掉了越界路径（paths=${JSON.stringify(r.paths)}）`)
+    })
+  }
+
+  it('F24 `cdk deploy` 不是 cd（词边界）⇒ 工作区内 allow', async () => {
+    const r = await run('cdk deploy')
+    assert.equal(r.result, 'allow', `cdk 被误判成 cd-invalid（paths=${JSON.stringify(r.paths)}）`)
+    assert.equal(r.pending.length, 0)
+  })
+
+  it('F25 `cd sub 2>/dev/null && ls` / `cd -P sub && ls` 仍是合法 cd ⇒ allow', async () => {
+    for (const cmd of ['cd sub 2>/dev/null && ls', 'cd -P sub && ls', 'cd sub >/dev/null && ls']) {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.result, 'allow', `${cmd} 被误判成 cd-invalid（paths=${JSON.stringify(r.paths)}）`)
+      assert.equal(r.pending.length, 0)
+    }
+  })
+
+  it('F26 引号内转义/正则文本不是路径 ⇒ 工作区内 allow', async () => {
+    for (const cmd of ['grep -rn "foo\\|bar" lib', "sed 's/a\\|b/x/p'"]) {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.pending.length, 0, `${cmd} 被当成不可判路径而误弹（paths=${JSON.stringify(r.paths)}）`)
+    }
+  })
+
+  it('F27 裸 `..` 操作数进判定：`ls ..` ⇒ ask，`ls .` ⇒ allow', async () => {
+    const up = await run('ls ..', execFrame('ls ..'))
+    assert.equal(up.pending.length, 1, `裸 .. 未被识别（HEAD 漏判）；paths=${JSON.stringify(up.paths)}`)
+    const dot = await run('ls .', execFrame('ls .'))
+    assert.equal(dot.result, 'allow', `裸 . 落在工作区内应放行（paths=${JSON.stringify(dot.paths)}）`)
+  })
+
+  it('F28 `&&` 后换行续行仍属后台列表 ⇒ ask（整条列表 & 结尾）', async () => {
+    const cmd = `cd sub &&\ntrue & cat ../${outsideName}/secret.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `续行后的 & 列表未识别（result=${r.result}, paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F29 `||` / `|` 后换行续行保持列表/管道语义，cd 不提交主 shell ⇒ ask', async () => {
+    for (const cmd of [
+      `cd sub ||\ntrue & cat ../${outsideName}/secret.txt`,
+      `true |\ncd sub && cat ../${outsideName}/secret.txt`,
+    ]) {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.pending.length, 1, `续行分隔符语义丢失（${cmd} => ${r.result}, paths=${JSON.stringify(r.paths)}）`)
+    }
+  })
+
+  it('F30 粘连短选项的裸 `..` 也是路径客体 ⇒ ask', async () => {
+    for (const cmd of [
+      'cp -t.. CHANGELOG.md',
+      'make -C.. -n install',
+      'git -C.. status',
+      'tar -C.. -cf out.tar CHANGELOG.md',
+    ]) {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(r.pending.length, 1, `-C.. / -t.. 未被识别（${cmd} => ${r.result}, paths=${JSON.stringify(r.paths)}）`)
+    }
+  })
+
+  it('F31 `|&` 按管道处理，不得当成后台 `&` 列表边界 ⇒ ask（不依赖 lastpipe）', async () => {
+    const cmd = `true |& cd sub && cat ../${outsideName}/secret.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `|& 被拆成 | + &（result=${r.result}, paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F32 `mkdir -p newdir && cd newdir && …` 保守 ASK（钉住已知取舍）', async () => {
+    const cmd = 'mkdir -p brand-new-dir && cd brand-new-dir && cat x.txt'
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `新目录 cd 被静默折算（result=${r.result}, paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F34 `&` 后换行：A 仍在后台子 shell，cd 不提交 ⇒ ask', async () => {
+    const cmd = `cd sub &\ncat ../${outsideName}/secret.txt`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `换行吞掉了 & 边界（result=${r.result}, paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F33 `cd sub &> /dev/null && cat ../x`：&> 是重定向，cd 生效 ⇒ allow', async () => {
+    const cmd = 'cd sub &> /dev/null && cat ../notes.txt'
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.result, 'allow', `&> 被误切成后台（paths=${JSON.stringify(r.paths)}）`)
+    assert.equal(r.pending.length, 0)
+  })
+
+  it('F20 isBackslashFragment 平台感知：只有裸词尾 `\\` 才是残片', () => {
+    assert.equal(isBackslashFragment('NoteFromClearErr\\', 'linux'), true, 'POSIX 下裸词尾随反斜杠是转义残片')
+    assert.equal(isBackslashFragment('dir\\', 'win32'), false, 'Windows 下 `dir\\` 是真实相对目录')
+    assert.equal(isBackslashFragment('C:\\Users\\x\\', 'win32'), false, '盘符路径本来就不是残片')
+    // v0.7.31【终审】：残片只认**裸词**；路径形态必须交给路径判定（否则 paths:[] ⇒ 自动放行）。
+    assert.equal(isBackslashFragment('/etc/passwd\\', 'linux'), false, '含 / 的尾反斜杠是路径客体')
+    assert.equal(isBackslashFragment('~/x\\', 'linux'), false, '~ 形态是路径客体')
+    assert.equal(isBackslashFragment('../a/b\\', 'linux'), false, '结构化相对路径是路径客体')
+    assert.equal(isBackslashFragment('..\\', 'linux'), false, '裸 .. + 尾反斜杠是结构化相对路径')
+    assert.equal(isBackslashFragment('a\\b\\', 'linux'), false, '含多个 \\ 的不是裸词残片')
+  })
+
+  it('F35 路径形态的尾 `\\` 不得被当残片丢弃 ⇒ ask（终审 fail-open）', async () => {
+    for (const cmd of [
+      'cat /etc/passwd\\',
+      'cat ~/.ssh/id_rsa\\',
+      'head -1 ../agentmemory/Makefile\\',
+      'ls /Library/Application\\ Support/',
+    ]) {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(
+        r.pending.length,
+        1,
+        `路径形态的尾反斜杠被当残片丢弃 ⇒ 工作区档按"无路径"放行（${cmd} => ${r.result}, paths=${JSON.stringify(r.paths)}）`,
+      )
+    }
+  })
+
+  it('F36 注释行 / 反斜杠续行不得让 `&` 后台列表逃逸 ⇒ ask', async () => {
+    for (const cmd of [
+      `cd sub && # c\ntrue & cat ../${outsideName}/secret.txt`,
+      `cd sub && \\\ntrue & cat ../${outsideName}/secret.txt`,
+    ]) {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(
+        r.pending.length,
+        1,
+        `注释/续行让 cd 提交到主 shell（result=${r.result}, paths=${JSON.stringify(r.paths)}）`,
+      )
+    }
+  })
+
+  it('F37 多行子 shell / 花括号组里的 cd 不得写回主 shell ⇒ ask', async () => {
+    for (const cmd of [
+      `(\ncd sub\n); cat ../${outsideName}/secret.txt`,
+      `{\ncd sub\n} | cat ../${outsideName}/secret.txt`,
+      `cd sub && (\ntrue\n) & cat ../${outsideName}/secret.txt`,
+    ]) {
+      const r = await run(cmd, execFrame(cmd))
+      assert.equal(
+        r.pending.length,
+        1,
+        `分组内的 cd 被当成主 shell cd（result=${r.result}, paths=${JSON.stringify(r.paths)}）`,
+      )
+    }
+  })
+})
+
 // 清理必须挂在 after 里：模块顶层的 rmSync 会在用例执行**之前**就删掉工作区
 // （node:test 先收集用例再跑），表现为"路径提取不到 ⇒ 每条都弹窗"的假失败。
 after(() => {
   rmSync(WORKSPACE, { recursive: true, force: true })
   rmSync(OUTSIDE, { recursive: true, force: true })
+  rmSync(OUTSIDE2, { recursive: true, force: true })
   rmSync(NEST, { recursive: true, force: true })
 })

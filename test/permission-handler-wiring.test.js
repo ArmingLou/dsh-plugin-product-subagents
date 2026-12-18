@@ -2208,6 +2208,36 @@ describe('v0.7.9 缺口A：allow-always 落盘（只写临时目录，绝不碰�
     assert.equal(rules.toolGrantSize('parent-1'), 1, '会话级工具档照旧同写（tools 档下 writeToolTier 为真）')
   })
 
+  it('v0.7.29 legacy 部分覆盖：allow-always 只落「未覆盖/已展示」的路径', async () => {
+    // 终审：legacy（客户端不回传 paths）此前把**全量 reqPaths** 持久化，
+    // 于是面板上没展示、已被工作区规则覆盖的区内路径也被写进 allowlist。
+    const ws = mkdtempSync(path.join(os.tmpdir(), 'legacy-partial-'))
+    mkdirSync(path.join(ws, 'sub'))
+    writeFileSync(path.join(ws, 'notes.txt'), 'x')
+    const command = 'cat notes.txt /etc/hosts'
+    const toolCall = {
+      _meta: { qoder: { toolName: 'Bash' } }, kind: 'execute', title: command,
+      rawInput: { command }, toolCallId: 'tc-legacy-partial',
+    }
+    const paths = extractPaths(toolCall, { cwd: ws })
+    const rules = createSessionRules({ expand: expandPathsWithParents })
+    const captured = []
+    const h = harness({
+      bindings: bound('child-A', { sessionId: 'acp-1' }, { cwd: ws }),
+      rules,
+      _appendUserRule: (rule) => { captured.push(rule); return { ok: true, count: captured.length } },
+    })
+    const p1 = h.permissionHandler({ product: 'qoder', sessionId: 'acp-1', description: 'Allow bash?', toolCall, paths })
+    await flush()
+    const [pending] = h.pendingEvents()
+    assert.deepEqual(pending.paths, ['/etc/hosts'], '前置：面板只展示未被工作区规则覆盖的路径')
+    h.onDecision({ childId: 'child-A', permId: pending.permId, answer: 'allow-always' })
+    assert.equal(await p1, 'allow')
+    assert.equal(captured.length, 1)
+    assert.deepEqual(captured[0].paths, ['/etc/hosts'], 'legacy 写入必须与面板一致，不得把已覆盖的区内路径也落盘')
+    rmSync(ws, { recursive: true, force: true })
+  })
+
   it('allow-always + 给定 paths 且解析不出工具名 ⇒ 仍按路径落盘，归因说「按互斥铁律不写工具档」', async () => {
     const rules = createSessionRules({ expand: expandPathsWithParents })
     const { h, captured } = captureHarness(rules)

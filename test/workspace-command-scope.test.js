@@ -574,6 +574,57 @@ describe('v0.7.29 逐路径并集：跨规则/跨来源拼凑覆盖', () => {
     assert.deepEqual(r.pending[0].suggestedDirs, [OUTSIDE2], '预填目录也只应来自剩余未覆盖路径')
   })
 
+  // v0.7.31 现场原样：`cd <已记住的外部目录> 2>/dev/null && sed … lib/index.js`。
+  // 提取层按**每段 cd 后的生效目录**解析相对路径（不再拼出 `<工作区>/lib/index.js`
+  // 这种伪路径）；cd 逃逸本身是"落点已知的区外目录"，区内路径仍由工作区档贡献。
+  it('E1 cd <外部目录> 后 sed 相对路径（外部目录已记住）⇒ allow、paths 无工作区伪路径', async () => {
+    mkdirSync(path.join(OUTSIDE, 'lib'), { recursive: true })
+    writeFileSync(path.join(OUTSIDE, 'lib', 'index.js'), 'export const x = 1\n')
+    const cmd = `cd ${OUTSIDE} 2>/dev/null && sed -n 1,5p lib/index.js`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE]) })
+    assert.equal(r.result, 'allow', `外部目录已记住却仍弹（paths=${JSON.stringify(r.paths)}）`)
+    assert.equal(r.pending.length, 0)
+    assert.ok(r.paths.includes(path.join(OUTSIDE, 'lib', 'index.js')), '相对路径必须按 cd 后的目录解析')
+    assert.ok(!r.paths.some((p) => p.startsWith(WORKSPACE)), `不得产生工作区伪路径（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('E2 cd <已记住的外部目录> + 工作区内路径 ⇒ allow（区内路径仍被工作区档覆盖）', async () => {
+    const cmd = `cd ${OUTSIDE} && cat ${path.join(WORKSPACE, 'notes.txt')}`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE]) })
+    assert.equal(r.result, 'allow', `cd 逃逸后区内路径无人覆盖（paths=${JSON.stringify(r.paths)}）`)
+    assert.equal(r.pending.length, 0)
+  })
+
+  it('E3 cd 逃逸但外部目录未被记住 ⇒ 仍弹，且只列真正未覆盖的 cd 目录', async () => {
+    const cmd = `cd ${OUTSIDE} && cat ${path.join(WORKSPACE, 'notes.txt')}`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, '未授权的外部目录不得因区内路径被覆盖而放行')
+    assert.equal(r.pending[0].askReason, 'shape:cwd-escape')
+    assert.deepEqual(r.pending[0].paths, [OUTSIDE], '区内路径已被工作区档覆盖，面板不应再列它')
+  })
+
+  it('E4 cd <未记住的外部目录> 后 sed 相对路径 ⇒ ask（安全边界保持）', async () => {
+    const cmd = `cd ${OUTSIDE} 2>/dev/null && sed -n 1,5p lib/index.js`
+    const r = await run(cmd, execFrame(cmd))
+    assert.equal(r.pending.length, 1, `cd 逃逸目录未授权时必须询问（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('E5 askReason 归因：有路径被覆盖 ⇒ paths-partial（tier-miss 分支已撤回，真实链路不可达）', () => {
+    const askReasonOf = new Function(
+      `${slice('const askReasonOf = (verdict, reqPathsIn, commandTextIn, isExec) => {', '\n    }', 'askReasonOf')}\nreturn askReasonOf`,
+    )()
+    assert.equal(
+      askReasonOf({ covered: ['/ws/a.txt'], uncovered: ['/ws/b.txt'] }, ['/ws/a.txt', '/ws/b.txt'], 'cmd', true),
+      'paths-partial',
+      '半覆盖时维持既有归因（shapeGate 优先；工作区档会覆盖全部区内路径 ⇒ 真正的 tier-miss 不可达）',
+    )
+    assert.equal(
+      askReasonOf({ covered: [], uncovered: ['/ext/a'] }, ['/ext/a'], 'cmd', true),
+      'no-workspace-cover',
+      '没有任何覆盖时不得报 paths-partial',
+    )
+  })
+
   it('U4 cwd 不匹配的规则不参与并集（不得跨项目借覆盖）⇒ 仍弹', async () => {
     const cmd = `cat ${path.join(OUTSIDE, 'secret.txt')}`
     const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE], path.join(os.tmpdir(), 'ws-other-cwd')) })
@@ -622,6 +673,50 @@ describe('v0.7.29 终审 fail-closed：闸门失败不得靠"只覆盖了区内�
     const cmd = 'cd link-out && cat ../x.txt'
     const r = await run(cmd, execFrame(cmd))
     assert.equal(r.pending.length, 1, `cd 软链逃逸后相对路径落点被判成工作区内（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  // v0.7.31 终审 Blocker A：软链目标（OUTSIDE）已被会话规则记住时，旧实现按字面
+  // `WS/link-out/../x.txt = WS/x.txt` 认为落在工作区内 ⇒ 自动放行；真实 bash 读的是
+  // `OUTSIDE/../x.txt`（= 工作区父目录，未授权）。物理真身解析后必须 ask。
+  it('F4b `cd <软链+外部目录已记住> && cat ../x.txt` ⇒ ask（链外父级仍未授权）', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Windows 目录软链不可移植')
+      return
+    }
+    const link = path.join(WORKSPACE, 'link-out-auth')
+    try { symlinkSync(OUTSIDE, link, 'dir') } catch (err) {
+      t.skip(`平台不支持软链：${err && err.message ? err.message : err}`)
+      return
+    }
+    const cmd = `cd ${path.join(WORKSPACE, 'link-out-auth')} && cat ../x.txt`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE]) })
+    assert.equal(r.pending.length, 1, `软链目标已授权不等于链外父级已授权（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  it('F4c `cd ./link-out && cat ../x.txt`（相对软链 + 目标已授权）⇒ ask', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Windows 目录软链不可移植')
+      return
+    }
+    const link = path.join(WORKSPACE, 'link-dot')
+    try { symlinkSync(OUTSIDE, link, 'dir') } catch (err) {
+      t.skip(`平台不支持软链：${err && err.message ? err.message : err}`)
+      return
+    }
+    const cmd = 'cd ./link-dot && cat ../x.txt'
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([OUTSIDE]) })
+    assert.equal(r.pending.length, 1, `相对软链同样按物理落点判定（paths=${JSON.stringify(r.paths)}）`)
+  })
+
+  // v0.7.31 终审 Blocker B：`cd A/OUT > ../y.txt` 的重定向在 cd **执行前**按旧目录解析。
+  // 旧实现按 cd 后目录解析成 `A/y.txt`（被 [A] 规则覆盖），真实写目标是工作区父级 ⇒ ask。
+  it('F4d `cd <已授权 A 下的 OUT> > ../y.txt && cat <WS>/notes.txt` ⇒ ask（写目标按 cd 前目录）', async () => {
+    const auth = mkdtempSync(path.join(os.tmpdir(), 'ws-auth-'))
+    const out = path.join(auth, 'OUT')
+    mkdirSync(out)
+    const cmd = `cd ${out} > ../y.txt && cat ${path.join(WORKSPACE, 'notes.txt')}`
+    const r = await run(cmd, execFrame(cmd), { seed: seedDirs([auth]) })
+    assert.equal(r.pending.length, 1, `cd 段重定向的真实写目标未进入请求路径（paths=${JSON.stringify(r.paths)}）`)
   })
 
   it('F5 `cd missing; cat ../<outside>/secret.txt` ⇒ ask（cd 失败不得拿失败目标当基准）', async () => {

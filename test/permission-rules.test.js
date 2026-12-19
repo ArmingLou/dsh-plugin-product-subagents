@@ -21,6 +21,7 @@ import {
   planGrantWrites,
   resolveRealPath,
   ruleCoversRequest,
+  segmentScopeOf,
   suggestedDirs,
   toolGrantKey,
   validateDeclaredPaths,
@@ -114,6 +115,48 @@ describe('v0.7.9 统一评估器：paths = 目录子树', () => {
       { tier: 'workspace', rules: workspaceRuleOf('/other') },
     ], { cwd: '/proj', commandText: 'cat /proj/a.txt', paths: ['/proj/a.txt'] })
     assert.equal(v.allowed, false, 'workspace 规则的 cwd 与请求 cwd 不同时不得参与')
+  })
+
+  // v0.7.31：`cwd-escape` 是"落点已知的区外目录"，不是"判不出"。
+  // 现场：`cd <已授权外部目录> && sed … lib/index.js` 里的区内路径过去因工作区档
+  // 整档失效而无人覆盖 ⇒ 无谓弹窗。安全边界：cd 目录必须出现在 req.paths 里
+  // （accounted 核对），否则仍 fail-closed（见 workspace-command-scope 的 F4/F5/F6）。
+  it('cwd-escape：segmentScopeOf 报 locationKnown 且 offender 是 cd 目录', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-ws-'))
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-out-'))
+    fs.writeFileSync(path.join(out, 'lib.js'), 'x\n')
+    const scope = segmentScopeOf(`cd ${out} && cat lib.js`, ws)
+    assert.equal(scope.ok, false)
+    assert.equal(scope.reason, 'cwd-escape')
+    assert.equal(scope.locationKnown, true, 'cd 目标存在且是目录 ⇒ 落点已知，不得当成"判不出"')
+    assert.deepEqual(scope.offenders, [out, path.join(out, 'lib.js')],
+      'cd 目录与按其解析出的区外路径都必须能被其它规则看见（accounted 核对）')
+  })
+
+  it('并集：cd 逃逸目录已被会话档覆盖 ⇒ 区内路径由工作区档贡献，整体放行', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-ws-'))
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-out-'))
+    fs.writeFileSync(path.join(ws, 'notes.txt'), 'x\n')
+    const command = `cd ${out} && cat ${path.join(ws, 'notes.txt')}`
+    const v = evaluateRuleSources([
+      { tier: 'session', rules: [{ cwd: null, paths: [out] }] },
+      { tier: 'workspace', rules: workspaceRuleOf(ws) },
+    ], { cwd: ws, commandText: command, paths: [out, path.join(ws, 'notes.txt')] })
+    assert.equal(v.allowed, true, 'cd 逃逸目录有授权时，区内路径不应再单独弹窗')
+    assert.equal(v.tier, 'union')
+  })
+
+  it('cd 逃逸目录未被任何规则覆盖 ⇒ 仍不放行，归因 cwd-escape', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-ws-'))
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-out-'))
+    fs.writeFileSync(path.join(ws, 'notes.txt'), 'x\n')
+    const command = `cd ${out} && cat ${path.join(ws, 'notes.txt')}`
+    const v = evaluateRuleSources([
+      { tier: 'workspace', rules: workspaceRuleOf(ws) },
+    ], { cwd: ws, commandText: command, paths: [out, path.join(ws, 'notes.txt')] })
+    assert.equal(v.allowed, false)
+    assert.equal(v.shapeGate, 'cwd-escape')
+    assert.deepEqual(v.uncovered, [out], '真正没被覆盖的只有 cd 目录')
   })
 
   it('请求没有任何路径 ⇒ 路径档永不命中（fail-closed）', () => {

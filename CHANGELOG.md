@@ -35,6 +35,26 @@
   剩余为空才放行，`uncovered` 只保留真正未覆盖的路径（面板只展示这部分）。
   `B6` 的 `cd sub && cat ../x.txt` 因此由 ask 放宽为 allow（落回工作区）；真正
   越界的 `../../x.txt` 仍转人工。
+- **`cwd-escape` 改为"落点已知"**（`lib/permission-rules.js`）：`planSegmentCwds`
+  已按磁盘事实折算 `cd` 目标，后续相对路径的基准是确定目录，故 `cd` 逃逸不再让工作区
+  档整档失效。工作区档可以继续贡献它确证的**区内**路径，`cd` 目录作为 offender 参与
+  "越界落点是否已在 `req.paths`"的核对——核对不过仍整条 fail-closed。修复
+  `cd <已记住的外部目录> && cat <工作区内文件>` 这类混合请求被无谓弹窗。
+- **终审 Blocker 返修（fail-open 收口）**：
+  - **软链 cwd**（`lib/command-segments.js` / `lib/bridges/acp.js` /
+    `lib/permission-rules.js`）：`planSegmentCwds` 额外给出生效目录的**物理真身**
+    （`physCwd` / `basePhysCwd`），含 `..` 的相对 token 按真身解析（POSIX `..` 在
+    软链之后取父级）。`cd WS/link-out && cat ../x.txt`（link-out→OUT）不再把链外
+    落点 `OUT/../x.txt` 算成工作区内 `WS/x.txt`；即使 OUT 已被会话规则记住，真实
+    读取的链外父级文件仍必须单独授权 ⇒ ask。
+  - **cd 段自身重定向**（同上 + `lib/permission-rules.js`）：`cd X > ../y` 的重定向
+    在 cd 执行前按**旧目录**解析；提取层与闸门对 cd 段统一用 `baseCwd`，且 cd 逃逸
+    后**不再整段跳过** token 扫描。越界写目标因此进入 `req.paths`/offenders 核对，
+    不能被对其他路径的授权"顺带"洗白 ⇒ ask。
+  - 新增反例测试：F4 + OUT 已授权、`cd <auth> > ../x && cat <ws>/…`、`cd ./link-out`。
+- **`askReason` 归因保持既有语义**：撤销上一轮"未覆盖路径全在区内改用 `tier-miss`"
+  的改动——该分支在真实调用链不可达（`shapeGate` 优先返回 / 工作区档覆盖全部区内
+  路径），只被合成 verdict 测到。恢复 `covered > 0 ⇒ paths-partial`，不留不可达分支。
 - **返修（终审阻塞 fail-open）**：形状/分段闸门失败的工作区规则**不再贡献覆盖**，
   除非闸门判出的越界落点已全部出现在请求路径里（可被会话/落盘档判定）；修复
   `cp --target-directory=../outside`、`cat notes.txt ../*.txt`、`cat --file=/etc/passwd`、

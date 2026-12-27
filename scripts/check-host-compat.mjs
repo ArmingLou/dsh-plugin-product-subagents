@@ -143,8 +143,12 @@ function readdirNames(dir) {
   }
 }
 
-/** Capability keys 0.1.x hosts declared and 0.2.1-alpha.3 no longer does. */
-const LEGACY_CAPABILITY_KEYS = ['persona', 'toolFilter']
+/**
+ * Capability keys older hosts declared and newer hosts no longer do:
+ * 0.1.x-only `persona`/`toolFilter`, and `outputSchema` (in the contract
+ * through 0.3.x, removed in 0.4.0-rc.1).
+ */
+const LEGACY_CAPABILITY_KEYS = ['persona', 'toolFilter', 'outputSchema']
 
 /** Every .js under the plugin's lib/, recursively (the sources the runtime runs). */
 function pluginSources(dir = join(root, 'lib')) {
@@ -438,7 +442,13 @@ async function main() {
     } catch (error) {
       bad('assertCapabilities REJECTS an agentPreset request although the plugin advertises agentPreset: true', error && error.message ? error.message : String(error))
     }
-    for (const [field, value] of [['agentOptions', { model: 'probe' }], ['outputSchema', { type: 'object' }]]) {
+    // outputSchema is no longer part of SubagentCapabilities on 0.4.0-rc.1
+    // (its assertCapabilities ignores the field entirely), so the honest-false
+    // rejection probe only runs when the installed host still declares it.
+    const honestFalseProbes = [['agentOptions', { model: 'probe' }]]
+    if (contractKeys.includes('outputSchema')) honestFalseProbes.push(['outputSchema', { type: 'object' }])
+    else ok('capability outputSchema was removed from SubagentCapabilities (no rejection probe needed on this host)')
+    for (const [field, value] of honestFalseProbes) {
       try {
         proto.assertCapabilities.call({}, probe, { ...base, [field]: value })
         bad(`assertCapabilities accepted a ${field} request while the plugin advertises ${field}: false (honest-false must fail loud, not silently drop)`)

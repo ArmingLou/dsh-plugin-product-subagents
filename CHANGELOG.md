@@ -1,4 +1,27 @@
-## [Unreleased] — dsh 0.3.0 适配
+## [0.7.31] — 2026-12-27
+
+**兼容性跟进：dsh `0.4.0-rc.1` 适配。**
+
+- `engines.dsh` 与 peer 依赖 `@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tools`
+  上界放宽为 `<0.5.0-0`（下界 `>=0.2.3-alpha.3` 保留）；`@deepseek-ai/cordis` peer
+  保持 `^4.2.0-alpha.2`（4.3.0 已满足）。
+- 0.4.0-rc.1 的 `SubagentCapabilities` 移除了 `outputSchema`（只剩
+  `agentOptions` / `agentPreset` / `depthLimit`），`assertCapabilities` 忽略该字段，
+  `SubagentStartRequest.outputSchema` / `SubagentResult.structured` /
+  `STRUCTURED_OUTPUT_TOOL` 均不存在：
+  - `scripts/check-host-compat.mjs`：`LEGACY_CAPABILITY_KEYS` 加入 `outputSchema`；
+    第 5 步 honest-false 探针仅在宿主契约仍包含 `outputSchema` 时探测，0.4 下跳过并
+    输出 ok 说明。
+  - `lib/host-compat.js`：`PROVIDER_CAPABILITIES` 保留 `outputSchema: false`（旧
+    0.2/0.3 宿主仍需要其 loud 拒绝；0.4 忽略多余键），相关注释同步说明 0.4 起不再协商。
+  - `test/capabilities-contract.test.js`：契约键改为 3 键
+    （`agentOptions` / `agentPreset` / `depthLimit`），`outputSchema` 归入 legacy；
+    保留旧契约下 `outputSchema: false` 的 loud 拒绝测试。
+- 验证：`npm test` / `npm run lint` 通过；`DSH_RUNTIME_ROOT=<0.4.0-rc.1> npm run
+  check:host` 0 FAIL（唯一 warning 为 0.3.x 起宿主不再调用的 legacy
+  `prepareContinuable` 钩子）。
+
+### dsh 0.3.0 适配
 
 **功能性改造：dsh `0.3.0-rc.1` 移除了 `SubagentProvider.prepareContinuable()`。**
 

@@ -26,10 +26,16 @@ import { registerProductDelegate } from '../lib/tools/product-delegate.js'
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const indexSource = () => readFileSync(join(root, 'lib', 'index.js'), 'utf8')
 
-/** `SubagentCapabilities` as declared by dsh 0.2.1-alpha.3 (types.d.ts:115-121). */
-const CONTRACT_KEYS = ['agentOptions', 'agentPreset', 'outputSchema', 'depthLimit']
-/** Declared by 0.1.x hosts, removed from the interface by 0.2.1-alpha.3. */
-const LEGACY_KEYS = ['persona', 'toolFilter']
+/**
+ * `SubagentCapabilities` as declared by dsh 0.4.0-rc.1 (the contract the
+ * plugin targets now): 0.2.1-alpha.3 also had `outputSchema`, dropped in 0.4.
+ */
+const CONTRACT_KEYS = ['agentOptions', 'agentPreset', 'depthLimit']
+/**
+ * Declared by older hosts only: `persona`/`toolFilter` by 0.1.x, `outputSchema`
+ * through 0.3.x (removed from the interface by 0.4.0-rc.1).
+ */
+const LEGACY_KEYS = ['outputSchema', 'persona', 'toolFilter']
 /** The object shipped in 0.7.18 — the negative control for every assertion here. */
 const V0718_CAPABILITIES = { agentOptions: false, persona: true, toolFilter: true }
 
@@ -110,25 +116,26 @@ const delegateExec = () => ({ agent: { session: { id: 'parent-1' }, options: {} 
 
 // ── (a) the advertisement covers the host contract ───────────────────────────
 
-test('capabilities: every SubagentCapabilities member of dsh 0.2.1-alpha.3 is advertised', () => {
+test('capabilities: every SubagentCapabilities member of dsh 0.4.0-rc.1 is advertised', () => {
   assert.deepEqual(missingContractMembers(PROVIDER_CAPABILITIES), [],
     'a missing member is `undefined` ⇒ falsy ⇒ assertCapabilities rejects the provider outright')
   for (const key of [...CONTRACT_KEYS, ...LEGACY_KEYS]) {
     assert.equal(typeof PROVIDER_CAPABILITIES[key], 'boolean', `${key} must be an explicit boolean`)
   }
   assert.deepEqual(Object.keys(PROVIDER_CAPABILITIES).sort(), [...CONTRACT_KEYS, ...LEGACY_KEYS].sort(),
-    'no capability key outside the contract and the documented legacy pair')
+    'no capability key outside the contract and the documented legacy keys')
 })
 
 test('capabilities: 0.7.18 genuinely failed this check (the test has teeth)', () => {
-  assert.deepEqual(missingContractMembers(V0718_CAPABILITIES), ['agentPreset', 'outputSchema', 'depthLimit'])
+  assert.deepEqual(missingContractMembers(V0718_CAPABILITIES), ['agentPreset', 'depthLimit'])
 })
 
-test('capabilities: legacy persona/toolFilter are kept only for pre-0.2.1 hosts', () => {
-  // The 0.2.1-alpha.3 interface no longer declares them and the runtime never
-  // reads either flag; they survive so an older host that still asserts them is
-  // not regressed. Dropping them is a separate, deliberate decision.
-  assert.deepEqual(LEGACY_KEYS.filter((key) => key in PROVIDER_CAPABILITIES).sort(), ['persona', 'toolFilter'])
+test('capabilities: legacy outputSchema/persona/toolFilter are kept only for older hosts', () => {
+  // The 0.4.0-rc.1 interface no longer declares any of them and the runtime
+  // never reads the flags; they survive so an older host that still asserts
+  // them is not regressed (0.4 ignores the unknown keys). Dropping them is a
+  // separate, deliberate decision.
+  assert.deepEqual(LEGACY_KEYS.filter((key) => key in PROVIDER_CAPABILITIES).sort(), ['outputSchema', 'persona', 'toolFilter'])
 })
 
 test('capabilities: the registration site uses the shared constant, not an inline literal', () => {
@@ -212,7 +219,10 @@ test('a preset request still requires inheritsParentContext === false', () => {
     'flipping agentPreset to true is only valid while the provider does not inherit the parent context')
 })
 
-test('outputSchema: false still rejects its request loudly', () => {
+test('outputSchema: false still rejects its request loudly on pre-0.4 hosts', () => {
+  // outputSchema was dropped from SubagentCapabilities in dsh 0.4.0-rc.1; this
+  // pins the old-contract behaviour (the fake predicate below transcribes the
+  // 0.2.1-alpha.3 check) for hosts that still negotiate the field.
   assert.equal(PROVIDER_CAPABILITIES.outputSchema, false)
   assert.throws(() => assertCapabilities(productProvider(PROVIDER_CAPABILITIES), request({ outputSchema: { type: 'object' } })),
     (error) => error.code === 'UNSUPPORTED_CAPABILITY' && /"outputSchema" capability/.test(error.message))

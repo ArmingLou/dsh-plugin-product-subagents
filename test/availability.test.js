@@ -6,6 +6,8 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import {
   DEFAULT_AVAILABILITY_TTL_MS,
+  DEFAULT_AVAILABILITY_PROBE_TIMEOUT_MS,
+  DEFAULT_RETRY_DELAYS_MS,
   detectAvailability,
   createAvailabilityMonitor,
   availabilityCacheFile,
@@ -60,6 +62,33 @@ function makeFakeProc() {
     proc.emit('exit', null, signal)
   }
   return proc
+}
+
+function makeFakeTimers() {
+  const scheduled = []
+  return {
+    scheduled,
+    setTimeout(fn, ms) {
+      const entry = { fn, ms, cleared: false, fired: false }
+      scheduled.push(entry)
+      return entry
+    },
+    clearTimeout(entry) {
+      if (entry) entry.cleared = true
+    },
+    active() {
+      return scheduled.filter((entry) => !entry.cleared && !entry.fired)
+    },
+    async fireNext() {
+      const entry = this.active()[0]
+      if (!entry) return false
+      entry.fired = true
+      entry.fn()
+      await new Promise((resolve) => setImmediate(resolve))
+      await new Promise((resolve) => setImmediate(resolve))
+      return true
+    },
+  }
 }
 
 test('detectAvailability 只做 PATH/缓存检查：PATH 存在时同步乐观可用且不启动进程', () => {
@@ -187,8 +216,9 @@ test('异步验证失败：更新 registered/reason、写缓存并触发 onUpdat
   assert.equal(spawned, before)
 })
 
-test('异步验证超时：有界等待后 SIGKILL，结果记失败', async () => {
+test('异步验证超时：有界等待后 SIGKILL，不写负缓存、保持乐观可用并登记短退避重试', async () => {
   const dir = tempDir()
+  const cacheDir = path.join(dir, 'cache')
   const { binDir } = makeBin(dir, 'hung-cli')
   let killed = null
   const spawn = () => {
@@ -196,20 +226,228 @@ test('异步验证超时：有界等待后 SIGKILL，结果记失败', async () 
     proc.kill = (signal) => { killed = signal }
     return proc
   }
+  const timers = makeFakeTimers()
+  const updates = []
+  let currentNow = 1_000_000
   const monitor = createAvailabilityMonitor(products('hung-cli'), {
-    dir: path.join(dir, 'cache'),
+    dir: cacheDir,
     env: envWith(binDir),
     platform: process.platform,
     spawn,
     timeoutMs: 30,
+    now: () => currentNow,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    onUpdate: (update) => updates.push(update),
   })
   const started = Date.now()
   const result = await monitor.verifyPending()
   const elapsed = Date.now() - started
   assert.equal(killed, 'SIGKILL')
-  assert.equal(result.acp.registered, false)
-  assert.match(result.acp.reason, /timed out after 30ms/)
+  assert.equal(result.acp.registered, true, '瞬态超时不得摘除 provider')
+  assert.equal(result.acp.reason, 'available')
+  assert.equal(updates.length, 0, '状态未变化不发 onUpdate')
+  assert.equal(fs.existsSync(availabilityCacheFile(cacheDir)), false, '超时不得写负缓存')
+  assert.deepEqual(monitor.pendingNames(), ['acp'])
+  assert.equal(monitor.retryAt('acp'), currentNow + DEFAULT_RETRY_DELAYS_MS[0])
+  assert.deepEqual(timers.active().map((entry) => entry.ms), [DEFAULT_RETRY_DELAYS_MS[0]])
   assert.ok(elapsed < 2000, `timeout must be bounded, elapsed=${elapsed}`)
+  monitor.dispose()
+  assert.equal(timers.active().length, 0, 'dispose 清除重试定时器')
+})
+
+test('超时后短退避重试成功：更新正缓存、清 retryAt 并发 onUpdate', async () => {
+  const dir = tempDir()
+  const cacheDir = path.join(dir, 'cache')
+  const { binDir } = makeBin(dir, 'flaky-cli')
+  let spawned = 0
+  let mode = 'hang'
+  const spawn = () => {
+    spawned += 1
+    const proc = makeFakeProc()
+    if (mode === 'hang') {
+      proc.kill = () => {}
+      return proc
+    }
+    setImmediate(() => proc.emit('close', 0, null))
+    return proc
+  }
+  const timers = makeFakeTimers()
+  const updates = []
+  let currentNow = 2_000_000
+  const monitor = createAvailabilityMonitor(products('flaky-cli'), {
+    dir: cacheDir,
+    env: envWith(binDir),
+    platform: process.platform,
+    spawn,
+    timeoutMs: 20,
+    now: () => currentNow,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    onUpdate: (update) => updates.push(update),
+  })
+  await monitor.verifyPending()
+  assert.equal(spawned, 1)
+  assert.equal(fs.existsSync(availabilityCacheFile(cacheDir)), false)
+  assert.equal(monitor.retryAt('acp'), currentNow + 60_000)
+
+  mode = 'ok'
+  currentNow += 60_001
+  assert.equal(await timers.fireNext(), true)
+  assert.equal(spawned, 2)
+  assert.equal(monitor.availability.acp.registered, true)
+  assert.deepEqual(monitor.pendingNames(), [])
+  assert.equal(monitor.retryAt('acp'), null)
+  assert.equal(timers.active().length, 0)
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0].registered, true)
+  const saved = JSON.parse(fs.readFileSync(availabilityCacheFile(cacheDir), 'utf8'))
+  assert.equal(saved.entries.acp.ok, true)
+})
+
+test('瞬态失败最多重试 2 次（60s → 5min）：耗尽后停止重试并保持乐观可用', async () => {
+  const dir = tempDir()
+  const cacheDir = path.join(dir, 'cache')
+  const { binDir } = makeBin(dir, 'always-hung-cli')
+  let spawned = 0
+  const spawn = () => {
+    spawned += 1
+    const proc = makeFakeProc()
+    proc.kill = () => {}
+    return proc
+  }
+  const timers = makeFakeTimers()
+  let currentNow = 3_000_000
+  const monitor = createAvailabilityMonitor(products('always-hung-cli'), {
+    dir: cacheDir,
+    env: envWith(binDir),
+    platform: process.platform,
+    spawn,
+    timeoutMs: 15,
+    now: () => currentNow,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  })
+  await monitor.verifyPending()
+  assert.equal(spawned, 1)
+  assert.deepEqual(timers.active().map((entry) => entry.ms), [60_000])
+
+  currentNow += 60_000
+  await timers.fireNext()
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(spawned, 2)
+  assert.deepEqual(timers.active().map((entry) => entry.ms), [300_000])
+  assert.equal(monitor.retryAt('acp'), currentNow + 300_000)
+
+  currentNow += 300_000
+  await timers.fireNext()
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(spawned, 3)
+  assert.equal(timers.active().length, 0, '最多 2 次重试后不再调度')
+  assert.deepEqual(monitor.pendingNames(), [])
+  assert.equal(monitor.retryAt('acp'), null)
+  assert.equal(monitor.availability.acp.registered, true)
+  assert.equal(fs.existsSync(availabilityCacheFile(cacheDir)), false)
+})
+
+test('被信号杀掉属瞬态失败：不写负缓存并登记重试', async () => {
+  const dir = tempDir()
+  const cacheDir = path.join(dir, 'cache')
+  const { binDir } = makeBin(dir, 'killed-cli')
+  const spawn = () => {
+    const proc = makeFakeProc()
+    setImmediate(() => proc.emit('close', null, 'SIGKILL'))
+    return proc
+  }
+  const timers = makeFakeTimers()
+  const monitor = createAvailabilityMonitor(products('killed-cli'), {
+    dir: cacheDir,
+    env: envWith(binDir),
+    platform: process.platform,
+    spawn,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  })
+  const result = await monitor.verifyPending()
+  assert.equal(result.acp.registered, true)
+  assert.equal(fs.existsSync(availabilityCacheFile(cacheDir)), false)
+  assert.equal(timers.active().length, 1)
+  assert.notEqual(monitor.retryAt('acp'), null)
+  monitor.dispose()
+})
+
+test('确定性失败仍写负缓存且不重试：ENOENT 与资源不足以外的 spawn 错误', async () => {
+  const dir = tempDir()
+  const cacheDir = path.join(dir, 'cache')
+  const { binDir } = makeBin(dir, 'enoent-cli')
+  const spawn = () => {
+    const proc = new EventEmitter()
+    setImmediate(() => {
+      const error = new Error('spawn enoent-cli ENOENT')
+      error.code = 'ENOENT'
+      proc.emit('error', error)
+    })
+    return proc
+  }
+  const timers = makeFakeTimers()
+  const updates = []
+  const monitor = createAvailabilityMonitor(products('enoent-cli'), {
+    dir: cacheDir,
+    env: envWith(binDir),
+    platform: process.platform,
+    spawn,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    onUpdate: (update) => updates.push(update),
+  })
+  const result = await monitor.verifyPending()
+  assert.equal(result.acp.registered, false)
+  assert.match(result.acp.reason, /ENOENT/)
+  assert.equal(timers.scheduled.length, 0, '确定性失败不得安排重试')
+  assert.equal(monitor.retryAt('acp'), null)
+  assert.equal(updates.length, 1)
+  const saved = JSON.parse(fs.readFileSync(availabilityCacheFile(cacheDir), 'utf8'))
+  assert.equal(saved.entries.acp.ok, false)
+  assert.match(saved.entries.acp.error, /ENOENT/)
+})
+
+test('瞬态失败后 cancel/dispose：清除重试定时器、不写缓存、不再重试', async () => {
+  const dir = tempDir()
+  const cacheDir = path.join(dir, 'cache')
+  const { binDir } = makeBin(dir, 'cancel-retry-cli')
+  let spawned = 0
+  const spawn = () => {
+    spawned += 1
+    const proc = makeFakeProc()
+    proc.kill = () => {}
+    return proc
+  }
+  const timers = makeFakeTimers()
+  const monitor = createAvailabilityMonitor(products('cancel-retry-cli'), {
+    dir: cacheDir,
+    env: envWith(binDir),
+    platform: process.platform,
+    spawn,
+    timeoutMs: 15,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  })
+  await monitor.verifyPending()
+  assert.equal(spawned, 1)
+  assert.equal(timers.active().length, 1)
+  monitor.dispose()
+  assert.equal(timers.active().length, 0, 'dispose 需清除已登记的重试定时器')
+  assert.equal(monitor.retryAt('acp'), null)
+  assert.deepEqual(monitor.pendingNames(), [])
+  assert.equal(fs.existsSync(availabilityCacheFile(cacheDir)), false)
+  await monitor.verifyPending()
+  await monitor.verify('acp')
+  assert.equal(spawned, 1)
+})
+
+test('默认探测超时常量：10000ms 且默认重试间隔为 60s/5min', () => {
+  assert.equal(DEFAULT_AVAILABILITY_PROBE_TIMEOUT_MS, 10000)
+  assert.deepEqual(DEFAULT_RETRY_DELAYS_MS, [60_000, 300_000])
 })
 
 test('按 provider single-flight：并发 verify 只 spawn 一次', async () => {

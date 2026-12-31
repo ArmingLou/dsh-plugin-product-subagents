@@ -1,3 +1,25 @@
+## [0.7.33] — 2026-12-31
+
+**可用性探测瞬态失败不再写 24h 负缓存（Track C1）。**
+
+- `lib/availability.js`：区分瞬态失败（`--version` 超时、被信号杀掉、临时资源不足类
+  spawn 错误 EMFILE/ENFILE/ENOMEM/EAGAIN/EINTR/EBUSY/ETIMEDOUT）与确定性失败
+  （ENOENT/非零退出码等）。瞬态失败不写 24h 负缓存、不改动既有状态（未知保持乐观
+  可用），仅在内存记录 `retryAt` 并按 60s → 5min 短退避重试（最多 2 次，间隔与
+  定时器可注入以便测试）；取消/abort 不写缓存不重试，`cancel()`/`dispose()` 清除
+  重试定时器；成功写正缓存，确定性失败仍写负缓存并触发 `onUpdate`。`retryAt(name)`
+  暴露待重试时间戳。默认 `--version` 探测超时提升为 10000ms
+  （`DEFAULT_AVAILABILITY_PROBE_TIMEOUT_MS`）。
+- `lib/config.js` + `lib/index.js`：新增 `availabilityProbeTimeoutMs`（默认 10000ms，
+  正整数校验），创建可用性监视器时传入 `timeoutMs`；`providerProbeTimeoutMs`
+  语义不变（仍只用于 provider catalog 探测）。
+- 测试：`test/availability.test.js` 更新超时语义并新增超时保持乐观可用/登记重试、
+  重试成功更新正缓存、瞬态失败最多重试 2 次后停止、信号杀掉属瞬态、ENOENT 仍写
+  负缓存且不重试、cancel/dispose 清除重试定时器不写缓存、默认超时常量；
+  `test/config.test.js` 覆盖 `availabilityProbeTimeoutMs` 合法/非法值。
+- 文档：README/README.zh 配置说明补充瞬态失败语义与 `availabilityProbeTimeoutMs`，
+  仍可删除 `$DSH_HOME/data/dsh-plugin-product-subagents/availability.json` 清理缓存。
+
 ## [0.7.32] — 2026-12-30
 
 **启动与收尾优化（T-B）：可用性缓存、懒目录探测、ACP 优雅收尾与生命周期收口。**

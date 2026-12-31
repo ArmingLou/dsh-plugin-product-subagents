@@ -12,6 +12,7 @@ test('valid configs pass', () => {
   })
   assert.equal(cfg.providers.cursor.command, 'agent')
   assert.equal(validateConfig({ availabilityCacheTtlMs: 600000 }).availabilityCacheTtlMs, 600000)
+  assert.equal(validateConfig({ availabilityProbeTimeoutMs: 10000 }).availabilityProbeTimeoutMs, 10000)
   assert.equal(validateConfig({ providerProbeOnStart: false }).providerProbeOnStart, false)
 })
 
@@ -21,4 +22,7 @@ test('invalid config fails loudly with a precise message', () => {
   assert.throws(() => validateConfig({ providers: { x: { type: 'banana' } } }), /providers\.x\.type/)
   assert.throws(() => validateConfig({ providers: { x: { command: '' } } }), /providers\.x\.command/)
   assert.throws(() => validateConfig({ availabilityCacheTtlMs: 0 }), /availabilityCacheTtlMs/)
+  assert.throws(() => validateConfig({ availabilityProbeTimeoutMs: 0 }), /availabilityProbeTimeoutMs/)
+  assert.throws(() => validateConfig({ availabilityProbeTimeoutMs: -1 }), /availabilityProbeTimeoutMs/)
+  assert.throws(() => validateConfig({ availabilityProbeTimeoutMs: 1.5 }), /availabilityProbeTimeoutMs/)
 })

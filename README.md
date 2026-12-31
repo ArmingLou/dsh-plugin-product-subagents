@@ -140,13 +140,21 @@ config:
   availabilityCacheTtlMs: 86400000 # CLI availability cache TTL (default 24h). Apply only does
                                    # PATH + cache lookup (cache hit = zero process). On miss/stale
                                    # with a PATH hit the CLI is optimistically available while a
-                                   # background `--version` (4s timeout, no shell, single-flight
-                                   # per provider) verifies it; failures update availability and
-                                   # emit `product-subagents/availability-updated`. Negative cache
-                                   # recovers when the CLI is replaced (mtime/size), TTL expires,
-                                   # or availability.json is deleted; verification is cancelled at
-                                   # teardown. Catalog probes wait for verification and skip failed
-                                   # providers.
+                                   # background `--version` (default 10s timeout, no shell,
+                                   # single-flight per provider) verifies it; deterministic failures
+                                   # (ENOENT/non-zero exit) update availability, write the negative
+                                   # cache and emit `product-subagents/availability-updated`.
+                                   # Transient failures (timeout/killed by signal/temporary resource
+                                   # shortage) never write the negative cache: existing state (or the
+                                   # optimistic available state) is kept and a bounded retry runs after
+                                   # 60s and then 5min (max 2 retries); cancel/dispose clears the retry
+                                   # timers. Negative cache recovers when the CLI is replaced
+                                   # (mtime/size), TTL expires, or availability.json is deleted;
+                                   # verification is cancelled at teardown. Catalog probes wait for
+                                   # verification and skip deterministically failed providers.
+  availabilityProbeTimeoutMs: 10000 # per-provider CLI availability `--version` probe timeout in ms
+                                    # (positive integer, default 10000); independent of
+                                    # providerProbeTimeoutMs (used by the provider catalog probe)
   providerCatalogTtlMs: 86400000   # TTL of a provider catalog entry (default 24h)
   providerProbeOnStart: true  # startup catalog probe policy: true = background refresh of stale
                               # entries; false = disable automatic startup probing; unset (default)

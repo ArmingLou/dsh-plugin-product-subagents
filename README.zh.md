@@ -114,11 +114,16 @@ config:
   registryPath: <path>        # 持久化远程会话注册表
   availabilityCacheTtlMs: 86400000 # CLI 可用性缓存 TTL(默认 24h)。apply 只做 PATH+缓存查询
                                    # (命中零子进程);未命中/过期且 PATH 存在时先乐观可用,后台
-                                   # 异步 `--version`(4s 超时、无 shell、按 provider single-flight)
-                                   # 验证;失败更新可用性并发 `product-subagents/availability-updated`。
-                                   # 负缓存恢复:CLI 替换/升级(mtime/size 变化)、TTL 过期或删除
-                                   # availability.json;teardown 会取消后台验证。目录探测等待验证
-                                   # 落定并跳过验证失败的 provider。
+                                   # 异步 `--version`(默认 10s 超时、无 shell、按 provider single-flight)
+                                   # 验证;确定性失败(ENOENT/非零退出)更新可用性、写负缓存并发
+                                   # `product-subagents/availability-updated`。瞬态失败(超时/被信号杀掉/
+                                   # 临时资源不足)不写负缓存:保持既有状态(未知则保持乐观可用),
+                                   # 并做有限短退避重试(60s 后一次、再 5min,最多 2 次);cancel/dispose
+                                   # 清除重试定时器。负缓存恢复:CLI 替换/升级(mtime/size 变化)、
+                                   # TTL 过期或删除 availability.json;teardown 会取消后台验证。
+                                   # 目录探测等待验证落定并跳过确定性失败的 provider。
+  availabilityProbeTimeoutMs: 10000 # 单个 CLI 可用性 `--version` 探测超时(ms,正整数,默认 10000);
+                                    # 与 providerProbeTimeoutMs(provider 目录探测用)互相独立
   providerCatalogTtlMs: 86400000   # provider 目录条目 TTL(默认 24h)
   providerProbeOnStart: true  # 启动目录探测策略:true=后台刷新过期条目;false=完全关闭自动启动探测;
                               # 未配置(默认)=懒策略:provider-catalog.json 有条目时启动不探,

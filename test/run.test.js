@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { winArgs, cmdQuote, parentCwd } from '../lib/run.js'
+import { winArgs, cmdQuote, parentCwd, killProcessTree } from '../lib/run.js'
 
 test('winArgs wraps the whole invocation in one outer pair of quotes', () => {
   const args = winArgs('claude.cmd', ['-p'])
@@ -40,4 +40,46 @@ test('parentCwd falls back to process.cwd()', () => {
   assert.equal(parentCwd(null), process.cwd())
   assert.equal(parentCwd({}), process.cwd())
   assert.equal(parentCwd({ session: { header: { cwd: '/tmp/x' } } }), '/tmp/x')
+})
+
+test('killProcessTree：Windows 用 taskkill /PID /T /F 杀整棵进程树', () => {
+  const proc = { pid: 4242, kills: [], kill(signal) { this.kills.push(signal) } }
+  let call = null
+  const ok = killProcessTree(proc, {
+    platform: 'win32',
+    spawnSync: (command, args, options) => {
+      call = { command, args, options }
+      return { status: 0 }
+    },
+  })
+  assert.equal(ok, true)
+  assert.equal(call.command, 'taskkill')
+  assert.deepEqual(call.args, ['/PID', '4242', '/T', '/F'])
+  assert.equal(call.options.stdio, 'ignore')
+  assert.deepEqual(proc.kills, [])
+})
+
+test('killProcessTree：Windows taskkill 失败回退 proc.kill；POSIX 直接 proc.kill', () => {
+  const proc = { pid: 7, kills: [], kill(signal) { this.kills.push(signal) } }
+  killProcessTree(proc, {
+    platform: 'win32',
+    spawnSync: () => ({ status: 1 }),
+  })
+  assert.deepEqual(proc.kills, ['SIGKILL'])
+
+  const posix = { pid: 8, kills: [], kill(signal) { this.kills.push(signal) } }
+  let called = false
+  killProcessTree(posix, {
+    platform: 'linux',
+    signal: 'SIGTERM',
+    spawnSync: () => { called = true; return { status: 0 } },
+  })
+  assert.equal(called, false)
+  assert.deepEqual(posix.kills, ['SIGTERM'])
+})
+
+test('killProcessTree：空句柄/杀进程抛错不抛出', () => {
+  assert.equal(killProcessTree(null), false)
+  const proc = { pid: 9, kill() { throw new Error('gone') } }
+  assert.equal(killProcessTree(proc, { platform: 'linux' }), false)
 })

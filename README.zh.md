@@ -112,8 +112,18 @@ config:
   maxConcurrentChildren: 8    # 同时存在的连续式子代理上限
   rolesDir: <path>            # 声明式角色库目录(默认 roles/)
   registryPath: <path>        # 持久化远程会话注册表
-  providerCatalogTtlMs: 86400000   # 条目超过此时长即视为过期并重探(默认 24h,仅作用于启动预探)
-  providerProbeOnStart: true  # 启动时只探测已过期的 provider(缓存新鲜时零进程开销)
+  availabilityCacheTtlMs: 86400000 # CLI 可用性缓存 TTL(默认 24h)。apply 只做 PATH+缓存查询
+                                   # (命中零子进程);未命中/过期且 PATH 存在时先乐观可用,后台
+                                   # 异步 `--version`(4s 超时、无 shell、按 provider single-flight)
+                                   # 验证;失败更新可用性并发 `product-subagents/availability-updated`。
+                                   # 负缓存恢复:CLI 替换/升级(mtime/size 变化)、TTL 过期或删除
+                                   # availability.json;teardown 会取消后台验证。目录探测等待验证
+                                   # 落定并跳过验证失败的 provider。
+  providerCatalogTtlMs: 86400000   # provider 目录条目 TTL(默认 24h)
+  providerProbeOnStart: true  # 启动目录探测策略:true=后台刷新过期条目;false=完全关闭自动启动探测;
+                              # 未配置(默认)=懒策略:provider-catalog.json 有条目时启动不探,
+                              # 仅首次安装(空目录)在 ready 后延迟 1.5–3s(含 jitter)串行探一次。
+                              # 显式刷新事件 `product-subagents/probe-provider` 不受此开关/TTL 限制。
   providerProbeTimeoutMs: 30000    # 单个 provider 探测硬上限(含 CLI 冷启动);超时则 SIGKILL 该子进程、
                                    # 写 error 条目,且不进行第二次重试
   # v0.7.3 提交失败分级(默认口径见 lib/submit-failure.js):

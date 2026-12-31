@@ -137,8 +137,23 @@ config:
   maxConcurrentChildren: 8    # cap on simultaneous continuable children
   rolesDir: <path>            # declarative role library (default: roles/)
   registryPath: <path>        # durable remote-session registry
-  providerCatalogTtlMs: 86400000   # re-probe a provider once its entry is older than this
-  providerProbeOnStart: true  # probe only stale providers at startup (0 cost when fresh)
+  availabilityCacheTtlMs: 86400000 # CLI availability cache TTL (default 24h). Apply only does
+                                   # PATH + cache lookup (cache hit = zero process). On miss/stale
+                                   # with a PATH hit the CLI is optimistically available while a
+                                   # background `--version` (4s timeout, no shell, single-flight
+                                   # per provider) verifies it; failures update availability and
+                                   # emit `product-subagents/availability-updated`. Negative cache
+                                   # recovers when the CLI is replaced (mtime/size), TTL expires,
+                                   # or availability.json is deleted; verification is cancelled at
+                                   # teardown. Catalog probes wait for verification and skip failed
+                                   # providers.
+  providerCatalogTtlMs: 86400000   # TTL of a provider catalog entry (default 24h)
+  providerProbeOnStart: true  # startup catalog probe policy: true = background refresh of stale
+                              # entries; false = disable automatic startup probing; unset (default)
+                              # = lazy: never probe when provider-catalog.json has entries, only
+                              # first install (empty catalog) probes once 1.5–3s after ready with
+                              # jitter. Explicit refresh via `product-subagents/probe-provider`
+                              # always works regardless of this setting/TTL.
   providerProbeTimeoutMs: 30000    # hard cap per provider probe, incl. CLI cold start;
                                    # on timeout the child process is SIGKILLed, the entry
                                    # records `error` and no second attempt is made

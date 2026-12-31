@@ -1,3 +1,59 @@
+## [0.7.32] — 2026-12-30
+
+**启动与收尾优化（T-B）：可用性缓存、懒目录探测、ACP 优雅收尾与生命周期收口。**
+
+- `lib/availability.js`：apply 路径不再同步 `spawnSyncProduct('--version')`（实测阻塞
+  ~1.9s）。同步阶段只做 PATH/可执行检查 + 持久化缓存
+  `$DSH_HOME/data/dsh-plugin-product-subagents/availability.json`（version=1、原子写、
+  临时文件名带 pid+随机后缀、0600，键含 product+解析路径+mtime/size，TTL 默认 24h
+  可配 `availabilityCacheTtlMs`）；缓存命中零进程。未命中/过期且 PATH 存在时先乐观
+  可用，再由 `createAvailabilityMonitor` 串行异步 `--version`（4s 超时、无 shell、
+  超时/取消 SIGKILL、按 provider single-flight），失败更新
+  `registered/command/reason`、写入负缓存并发 `product-subagents/availability-updated`；
+  PATH 不存在同步不可用。负缓存恢复：CLI 替换/升级（mtime/size 变化）、TTL 过期或
+  删除 `availability.json`。`detectAvailability` 保留同步导出但不再 spawnSync。
+  `resolveCommand` 去 PATH 引号、按 PATHEXT 展开并归一化为绝对路径。
+- `lib/index.js` 生命周期收口：可用性监视器新增 `cancel()`/`dispose()`（取消标记、
+  清定时器、SIGKILL 活跃探测进程、阻断串行循环、取消后不写缓存/不改状态/不发事件）；
+  provider 探测新增 `cancel()`/`dispose()`（中止在途等待、阻断后续目标、不落盘/
+  不发事件、探测结束确保终止已 spawn 进程）；插件 teardown 清理 dispose/startup
+  定时器并调用两者 cancel。可用性验证失败后，宿主直接调用 provider `start()` /
+  `prepareContinuable()` 或直接创建 continuable 子代理（`agent/created`）都会以
+  明确错误拒绝（与 `product_delegate` 口径一致），不再拉起已知不可用 CLI。
+- `lib/provider-catalog.js` + `lib/index.js`：provider 目录启动懒化——热/过期缓存启动
+  不自动探测外部 CLI；仅空目录（首次安装）在 ready 后延迟 1.5–3s（含 jitter）后台
+  串行探一次。`providerProbeOnStart: true` 显式启用过期项后台刷新，`false` 完全关闭，
+  未配置用懒策略；保留持久化目录/TTL/inFlight 去重/串行与显式刷新入口
+  `product-subagents/probe-provider`（不受开关/TTL 限制）。**时序修正**：目录探测
+  （启动或显式请求）先等待可用性异步验证落定，并在触发时重新过滤
+  `availability[name].registered === false` 的项，避免冷启动同时拉起 `--version`
+  与 ACP 探测会话。`providerProbeTimeoutMs` 仍来自 profile 配置。注：`mcpServers: []`
+  只控制 DSH 传给 ACP 会话的 MCP 清单，不会关闭 CLI 自身加载的 MCP；不添加猜测性
+  `--no-mcp`/环境变量抑制。
+- `lib/bridges/acp.js`：`dispose` 的 `session/close` 改为有界等待（≤250ms，且不超过
+  grace），永不 resolve / 同步抛错 / 异步 reject / 迟到 rejection 都不阻塞收尾并继续
+  `terminateGracefully`；仅在 agent 声明 `sessionCapabilities.close` 时调用
+  `closeSession`（能力未知的旧 remote 仍按有界尝试处理）。随后先 `stdin.end()` +
+  有界等待（默认 1s；`disposeGraceMs` 是桥接层构造入参，限制 500–1500ms，**不是**
+  插件 config 项）再 `SIGTERM`，仍未退出则 `SIGKILL` 兜底；无 stdin、无事件接口的
+  句柄也有边界处理。中断/重连路径的 fire-and-forget `closeSession` 吞掉异步 reject。
+  Windows 通过 `lib/run.js` 的 `killProcessTree` 使用 `taskkill /PID /T /F` 杀进程树
+  （`availability` / ACP 收尾 / `runCommand` 统一复用）。
+- `lib/config.js`：新增 `availabilityCacheTtlMs`。
+- 测试：新增 `test/availability.test.js`（同步 PATH/缓存、异步成功/失败/超时/
+  single-flight、负缓存、mtime/size 与 TTL 失效、600 权限、cancel 阻断/杀进程/不写
+  缓存/不发事件、缓存损坏与写入失败、PATH 引号与 PATHEXT 静态模拟）、
+  `test/provider-catalog-lazy.test.js`（热/过期/空目录启动策略、开关语义、显式刷新
+  与并发去重、prober cancel 与进程终止）、`test/acp-dispose.test.js`（stdin 优雅退出、
+  有界转 SIGTERM、SIGKILL 兜底、已退出不重复发信号、closeSession 永不 resolve/迟到
+  rejection/同步抛错、无 stdin、能力声明与无事件接口边界）、
+  `test/apply-lifecycle.test.js`（apply 不调用 spawnSync、验证失败后 start/
+  prepareContinuable 明确拒绝、teardown 取消挂起探测与启动定时器、可用性验证先于
+  catalog 探测的时序与失败项过滤）；`test/run.test.js` 覆盖 Windows taskkill 模拟，
+  `test/config.test.js` 覆盖新配置项。全部 fake spawn/bridge，不依赖真实 CLI/API Key。
+- 验证：`npm test` 全部通过；`npm run lint` 通过；`npm run check:host` 0 FAIL（仅既有
+  legacy `prepareContinuable` warning，host contract OK on @deepseek-ai/dsh@0.4.0-rc.2）。
+
 ## [0.7.31] — 2026-12-27
 
 **兼容性跟进：dsh `0.4.0-rc.1` 适配。**
